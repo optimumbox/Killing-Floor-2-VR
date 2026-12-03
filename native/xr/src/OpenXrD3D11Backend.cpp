@@ -525,7 +525,13 @@ struct OpenXrD3D11Backend::Impl {
         info.eyeGazeExtension = std::any_of(extensions.begin(), extensions.end(), [](const auto& extension) {
             return std::strcmp(extension.extensionName, XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME) == 0;
         });
-        const char* enabled[] = {XR_KHR_D3D11_ENABLE_EXTENSION_NAME, XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME};
+        info.visibilityMaskExtension = std::any_of(extensions.begin(), extensions.end(), [](const auto& extension) {
+            return std::strcmp(extension.extensionName, XR_KHR_VISIBILITY_MASK_EXTENSION_NAME) == 0;
+        });
+        const char* enabled[3] = {XR_KHR_D3D11_ENABLE_EXTENSION_NAME};
+        std::uint32_t enabledCount = 1;
+        if (info.eyeGazeExtension) enabled[enabledCount++] = XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME;
+        if (info.visibilityMaskExtension) enabled[enabledCount++] = XR_KHR_VISIBILITY_MASK_EXTENSION_NAME;
         XrInstanceCreateInfo create{XR_TYPE_INSTANCE_CREATE_INFO};
         std::snprintf(create.applicationInfo.applicationName, sizeof(create.applicationInfo.applicationName), "%s",
             options.applicationName ? options.applicationName : "KF2VR standalone");
@@ -533,7 +539,7 @@ struct OpenXrD3D11Backend::Impl {
         std::snprintf(create.applicationInfo.engineName, sizeof(create.applicationInfo.engineName), "KF2VR");
         create.applicationInfo.engineVersion = 1;
         create.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 0);
-        create.enabledExtensionCount = info.eyeGazeExtension ? 2u : 1u;
+        create.enabledExtensionCount = enabledCount;
         create.enabledExtensionNames = enabled;
         Check(xrCreateInstance(&create, &instance), "xrCreateInstance");
         XrInstanceProperties properties{XR_TYPE_INSTANCE_PROPERTIES};
@@ -1079,6 +1085,34 @@ bool OpenXrD3D11Backend::ShouldQuit() const { return impl_->quit; }
 SessionState OpenXrD3D11Backend::State() const { return PublicState(impl_->sessionState); }
 const std::string& OpenXrD3D11Backend::LastError() const { return impl_->error; }
 const RuntimeInfo& OpenXrD3D11Backend::Info() const { return impl_->info; }
+bool OpenXrD3D11Backend::VisibilityMask(unsigned eye, std::vector<float>& tangents) const {
+    tangents.clear();
+    const auto& x = *impl_;
+    if (!x.info.visibilityMaskExtension || x.instance == XR_NULL_HANDLE || x.session == XR_NULL_HANDLE || eye > 1) return false;
+    PFN_xrGetVisibilityMaskKHR get = nullptr;
+    if (XR_FAILED(xrGetInstanceProcAddr(x.instance, "xrGetVisibilityMaskKHR", reinterpret_cast<PFN_xrVoidFunction*>(&get))) || !get)
+        return false;
+    XrVisibilityMaskKHR mask{XR_TYPE_VISIBILITY_MASK_KHR};
+    if (XR_FAILED(get(x.session, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, eye, XR_VISIBILITY_MASK_TYPE_HIDDEN_TRIANGLE_MESH_KHR, &mask)))
+        return false;
+    if (!mask.vertexCountOutput || !mask.indexCountOutput) return true;
+    std::vector<XrVector2f> vertices(mask.vertexCountOutput);
+    std::vector<std::uint32_t> indices(mask.indexCountOutput);
+    mask.vertexCapacityInput = mask.vertexCountOutput; mask.vertices = vertices.data();
+    mask.indexCapacityInput = mask.indexCountOutput; mask.indices = indices.data();
+    if (XR_FAILED(get(x.session, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, eye, XR_VISIBILITY_MASK_TYPE_HIDDEN_TRIANGLE_MESH_KHR, &mask)))
+        return false;
+    // Vertices lie on the z=-1 plane of the view: x, y are tangents (y up).
+    const std::uint32_t count = std::min<std::uint32_t>(mask.indexCountOutput, static_cast<std::uint32_t>(indices.size())) / 3 * 3;
+    tangents.reserve(count * 2);
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const std::uint32_t v = indices[i];
+        if (v >= vertices.size()) { tangents.clear(); return false; }
+        tangents.push_back(vertices[v].x);
+        tangents.push_back(vertices[v].y);
+    }
+    return true;
+}
 const FrameCounters& OpenXrD3D11Backend::Counters() const { return impl_->counters; }
 } // namespace kf2vr::xr
 

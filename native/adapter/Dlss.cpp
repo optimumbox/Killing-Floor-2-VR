@@ -13,6 +13,8 @@
 #include <nvsdk_ngx.h>
 #include <nvsdk_ngx_helpers.h>
 
+#include "Foveation.h"
+
 namespace kf2vr::adapter {
 namespace {
 using Microsoft::WRL::ComPtr;
@@ -89,6 +91,74 @@ void CS(uint3 id : SV_DispatchThreadID) {
     Target[id.xy] = float4(saturate((b * w + d * w + f * w + h * w + e) * weight), centre.a);
 }
 )";
+// Foveated DLSS: the crop's motion, the eye's own plus how far the crop moved
+// since the last frame (UV units of the eye), so DLSS's history follows it.
+constexpr char kCropMotionShader[]=R"(
+cbuffer CropMotion : register(b0) {
+    int2 Origin;
+    float2 Shift;
+    uint2 Size;
+    uint2 Padding;
+};
+Texture2D<float2> Motion : register(t0);
+RWTexture2D<float2> Target : register(u0);
+[numthreads(8,8,1)]
+void CS(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= Size.x || id.y >= Size.y) return;
+    Target[id.xy] = Motion.Load(int3(int2(id.xy) + Origin, 0)) + Shift;
+}
+)";
+// Foveated DLSS: the eye's output, the DLSS crop where it lies and the frame's
+// bilinear upscale around it (sampled where the scene was, undoing the
+// jitter), blended over the feather band. The weight is CropWeight in
+// Foveation.h, line for line.
+constexpr char kComposeShader[]=R"(
+cbuffer Compose : register(b0) {
+    float2 OutSize;
+    float2 Jitter;      // Render pixels, x right, y down.
+    float2 InvRender;
+    float Feather;
+    float Show;
+    float4 Crop;        // Output pixels: x, y, width, height.
+};
+Texture2D<float4> Frame : register(t0);
+Texture2D<float4> Fovea : register(t1);
+SamplerState Linear : register(s0);
+RWTexture2D<float4> Target : register(u0);
+float Weight(float2 p) {
+    if (p.x < Crop.x || p.y < Crop.y || p.x >= Crop.x + Crop.z || p.y >= Crop.y + Crop.w) return 0;
+    if (!(Feather > 0)) return 1;
+    float d = Feather;
+    if (Crop.x > 0) d = min(d, p.x - Crop.x);
+    if (Crop.y > 0) d = min(d, p.y - Crop.y);
+    if (Crop.x + Crop.z < OutSize.x) d = min(d, Crop.x + Crop.z - p.x);
+    if (Crop.y + Crop.w < OutSize.y) d = min(d, Crop.y + Crop.w - p.y);
+    return saturate(d / Feather);
+}
+[numthreads(8,8,1)]
+void CS(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= (uint)OutSize.x || id.y >= (uint)OutSize.y) return;
+    const float2 p = float2(id.xy) + 0.5;
+    const float w = Weight(p);
+    float4 c = 0;
+    if (w < 1) {
+        c = Frame.SampleLevel(Linear, p / OutSize - Jitter * InvRender, 0);
+        if (Show > 0.5) c.rgb = lerp(c.rgb, float3(1, 0, 0), 0.25);
+    }
+    if (w > 0) c = lerp(c, Fovea.Load(int3(int2(id.xy) - int2(Crop.xy), 0)), w);
+    Target[id.xy] = c;
+}
+)";
+struct alignas(16) CropMotionConstants {
+    int origin[2]; float shift[2];
+    unsigned size[2], padding[2];
+};
+static_assert(sizeof(CropMotionConstants)==32);
+struct alignas(16) ComposeConstants {
+    float outSize[2], jitter[2], invRender[2], feather, show, crop[4];
+};
+static_assert(sizeof(ComposeConstants)==48);
+
 struct alignas(16) SharpenConstants {
     float peak, padding[3];
     unsigned size[2], padding2[2];
@@ -226,8 +296,10 @@ struct DlssUpscaler::Impl {
     ID3D11Device* device=nullptr;
     ComPtr<ID3D11DeviceContext1> context;
     ComPtr<ID3DDeviceContextState> privateState;
-    ComPtr<ID3D11ComputeShader> motionShader, sharpenShader;
-    ComPtr<ID3D11Buffer> constants, sharpenConstants;
+    ComPtr<ID3D11ComputeShader> motionShader, sharpenShader, cropMotionShader, composeShader;
+    ComPtr<ID3D11Buffer> constants, sharpenConstants, cropMotionConstants, composeConstants;
+    ComPtr<ID3D11SamplerState> linear;
+    bool foveaReady=false, foveaBroken=false;
     NVSDK_NGX_Parameter* params=nullptr;
     bool ngxReady=false, attempted=false;
     struct Eye {
@@ -242,6 +314,15 @@ struct DlssUpscaler::Impl {
         DXGI_FORMAT colorFormat=DXGI_FORMAT_UNKNOWN;
         pinned::NativeMatrix4 previousView{}, previousProjection{};
         bool historyValid=false;
+        // Foveated DLSS.
+        ComPtr<ID3D11ShaderResourceView> colorInView, motionView;
+        ComPtr<ID3D11Texture2D> cropMotion, cropOut;
+        ComPtr<ID3D11UnorderedAccessView> cropMotionUav;
+        ComPtr<ID3D11ShaderResourceView> cropOutView;
+        NVSDK_NGX_Handle* cropFeature=nullptr;
+        unsigned cropWidth=0, cropHeight=0, cropOutWidth=0, cropOutHeight=0;
+        foveation::CropState crop{};
+        bool cropUsed=false, wholeUsed=false;
     };
     std::array<Eye,2> eyes;
 
@@ -322,15 +403,102 @@ struct DlssUpscaler::Impl {
 
     void ReleaseFeature(Eye& e) {
         if (e.feature) { NVSDK_NGX_D3D11_ReleaseFeature(e.feature); e.feature=nullptr; }
+        if (e.cropFeature) { NVSDK_NGX_D3D11_ReleaseFeature(e.cropFeature); e.cropFeature=nullptr; }
+        e.cropWidth=e.cropHeight=e.cropOutWidth=e.cropOutHeight=0;
+        e.crop={}; e.cropUsed=e.wholeUsed=false;
+    }
+    static NVSDK_NGX_PerfQuality_Value Quality(DlssMode mode, bool sameSize) {
+        if (sameSize) return NVSDK_NGX_PerfQuality_Value_DLAA;
+        switch (mode) {
+        case DlssMode::Balanced: return NVSDK_NGX_PerfQuality_Value_Balanced;
+        case DlssMode::Performance: return NVSDK_NGX_PerfQuality_Value_MaxPerf;
+        case DlssMode::UltraPerformance: return NVSDK_NGX_PerfQuality_Value_UltraPerformance;
+        default: return NVSDK_NGX_PerfQuality_Value_MaxQuality;
+        }
+    }
+    bool Compile(const char* source, std::size_t size, const char* name, ComPtr<ID3D11ComputeShader>& out, std::string& error) {
+        ComPtr<ID3DBlob> code, messages;
+        HRESULT hr=D3DCompile(source,size,name,nullptr,nullptr,"CS","cs_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code,&messages);
+        if (FAILED(hr)) {
+            error=std::string("D3DCompile(")+name+"): ";
+            if (messages) error.append(static_cast<const char*>(messages->GetBufferPointer()),messages->GetBufferSize());
+            return false;
+        }
+        hr=device->CreateComputeShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&out);
+        if (FAILED(hr)) { error=Hex("CreateComputeShader",hr); return false; }
+        return true;
+    }
+    bool StartFovea(std::string& error) {
+        if (foveaReady) return true;
+        if (foveaBroken) { error="foveated DLSS failed earlier"; return false; }
+        foveaBroken=true;
+        if (!Compile(kCropMotionShader,sizeof(kCropMotionShader)-1,"KF2VR DLSS crop motion",cropMotionShader,error) ||
+            !Compile(kComposeShader,sizeof(kComposeShader)-1,"KF2VR DLSS compose",composeShader,error)) return false;
+        D3D11_BUFFER_DESC cb{};cb.ByteWidth=sizeof(CropMotionConstants);cb.Usage=D3D11_USAGE_DYNAMIC;
+        cb.BindFlags=D3D11_BIND_CONSTANT_BUFFER;cb.CPUAccessFlags=D3D11_CPU_ACCESS_WRITE;
+        HRESULT hr=device->CreateBuffer(&cb,nullptr,&cropMotionConstants);
+        if (FAILED(hr)) { error=Hex("CreateBuffer(DLSS crop motion constants)",hr); return false; }
+        cb.ByteWidth=sizeof(ComposeConstants);
+        hr=device->CreateBuffer(&cb,nullptr,&composeConstants);
+        if (FAILED(hr)) { error=Hex("CreateBuffer(DLSS compose constants)",hr); return false; }
+        D3D11_SAMPLER_DESC sd{};
+        sd.Filter=D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+        sd.AddressU=sd.AddressV=sd.AddressW=D3D11_TEXTURE_ADDRESS_CLAMP;
+        sd.ComparisonFunc=D3D11_COMPARISON_NEVER; sd.MaxLOD=D3D11_FLOAT32_MAX;
+        hr=device->CreateSamplerState(&sd,&linear);
+        if (FAILED(hr)) { error=Hex("CreateSamplerState(DLSS compose)",hr); return false; }
+        foveaBroken=false; foveaReady=true;
+        return true;
+    }
+    // The eye's crop resources and its own DLSS feature, cw x ch in, cow x coh out.
+    bool EnsureCrop(Eye& e, DlssMode mode, unsigned cw, unsigned ch, unsigned cow, unsigned coh, DXGI_FORMAT outFormat,
+                    std::string& error) {
+        if (!e.colorInView) {
+            HRESULT hr=device->CreateShaderResourceView(e.colorIn.Get(),nullptr,&e.colorInView);
+            if (FAILED(hr)) { error=Hex("CreateShaderResourceView(DLSS colour)",hr); return false; }
+        }
+        if (!e.motionView) {
+            HRESULT hr=device->CreateShaderResourceView(e.motion.Get(),nullptr,&e.motionView);
+            if (FAILED(hr)) { error=Hex("CreateShaderResourceView(DLSS motion)",hr); return false; }
+        }
+        D3D11_TEXTURE2D_DESC od{};
+        if (e.cropOut) e.cropOut->GetDesc(&od);
+        if (e.cropFeature && e.cropWidth==cw && e.cropHeight==ch && e.cropOutWidth==cow && e.cropOutHeight==coh &&
+            od.Format==outFormat) return true;
+        if (e.cropFeature) { NVSDK_NGX_D3D11_ReleaseFeature(e.cropFeature); e.cropFeature=nullptr; }
+        if (!Texture(cw,ch,DXGI_FORMAT_R16G16_FLOAT,D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_UNORDERED_ACCESS,e.cropMotion,"CreateTexture2D(DLSS crop motion)",error)) return false;
+        if (!Texture(cow,coh,outFormat,D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_UNORDERED_ACCESS,e.cropOut,"CreateTexture2D(DLSS crop output)",error)) return false;
+        e.cropMotionUav.Reset(); e.cropOutView.Reset();
+        HRESULT hr=device->CreateUnorderedAccessView(e.cropMotion.Get(),nullptr,&e.cropMotionUav);
+        if (FAILED(hr)) { error=Hex("CreateUnorderedAccessView(DLSS crop motion)",hr); return false; }
+        hr=device->CreateShaderResourceView(e.cropOut.Get(),nullptr,&e.cropOutView);
+        if (FAILED(hr)) { error=Hex("CreateShaderResourceView(DLSS crop output)",hr); return false; }
+        NVSDK_NGX_DLSS_Create_Params create{};
+        create.Feature.InWidth=cw;create.Feature.InHeight=ch;
+        create.Feature.InTargetWidth=cow;create.Feature.InTargetHeight=coh;
+        create.Feature.InPerfQualityValue=Quality(mode,cw==cow && ch==coh);
+        create.InFeatureCreateFlags=NVSDK_NGX_DLSS_Feature_Flags_MVLowRes;
+        const auto result=NGX_D3D11_CREATE_DLSS_EXT(context.Get(),&e.cropFeature,params,&create);
+        if (NVSDK_NGX_FAILED(result) || !e.cropFeature) { e.cropFeature=nullptr; error=Hex("NGX_D3D11_CREATE_DLSS_EXT(crop)",result); return false; }
+        e.cropWidth=cw;e.cropHeight=ch;e.cropOutWidth=cow;e.cropOutHeight=coh;
+        e.crop={}; e.cropUsed=false;
+        return true;
+    }
+    template<class T> bool Upload(ID3D11Buffer* buffer, const T& value) {
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(context->Map(buffer,0,D3D11_MAP_WRITE_DISCARD,0,&mapped))) return false;
+        std::memcpy(mapped.pData,&value,sizeof(value));
+        context->Unmap(buffer,0);
+        return true;
     }
 
     bool EnsureEye(Eye& e, DlssMode mode, DXGI_FORMAT colorFormat, unsigned rw, unsigned rh,
-                   unsigned ow, unsigned oh, unsigned dw, unsigned dh, std::string& error) {
+                   unsigned ow, unsigned oh, unsigned dw, unsigned dh, bool whole, std::string& error) {
         if (e.colorFormat!=colorFormat || e.renderWidth!=rw || e.renderHeight!=rh) {
             if (!Texture(rw,rh,colorFormat,D3D11_BIND_SHADER_RESOURCE,e.colorIn,"CreateTexture2D(DLSS colour)",error)) return false;
             if (!Texture(rw,rh,DXGI_FORMAT_R32_FLOAT,D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_UNORDERED_ACCESS,e.depthOut,"CreateTexture2D(DLSS depth)",error)) return false;
             if (!Texture(rw,rh,DXGI_FORMAT_R16G16_FLOAT,D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_UNORDERED_ACCESS,e.motion,"CreateTexture2D(DLSS motion)",error)) return false;
-            e.motionUav.Reset();e.depthUav.Reset();
+            e.motionUav.Reset();e.depthUav.Reset();e.colorInView.Reset();e.motionView.Reset();
             HRESULT hr=device->CreateUnorderedAccessView(e.motion.Get(),nullptr,&e.motionUav);
             if (FAILED(hr)) { error=Hex("CreateUnorderedAccessView(DLSS motion)",hr); return false; }
             hr=device->CreateUnorderedAccessView(e.depthOut.Get(),nullptr,&e.depthUav);
@@ -347,8 +515,8 @@ struct DlssUpscaler::Impl {
             if (FAILED(hr)) { error=Hex("CreateShaderResourceView(DLSS depth copy)",hr); return false; }
             e.depthWidth=dw;e.depthHeight=dh;
         }
-        if (!e.feature || e.outputWidth!=ow || e.outputHeight!=oh) {
-            ReleaseFeature(e);
+        if (e.outputWidth!=ow || e.outputHeight!=oh) { ReleaseFeature(e); e.historyValid=false; }
+        if (whole && !e.feature) {
             NVSDK_NGX_PerfQuality_Value quality=NVSDK_NGX_PerfQuality_Value_MaxQuality;
             switch (mode) {
             case DlssMode::Dlaa: quality=NVSDK_NGX_PerfQuality_Value_DLAA; break;
@@ -377,6 +545,8 @@ struct DlssUpscaler::Impl {
 
     void Shutdown() {
         for (auto& e:eyes) { ReleaseFeature(e); e=Eye{}; }
+        cropMotionShader.Reset();composeShader.Reset();cropMotionConstants.Reset();composeConstants.Reset();linear.Reset();
+        foveaReady=false;
         if (params) { NVSDK_NGX_D3D11_DestroyParameters(params); params=nullptr; }
         if (ngxReady && device) NVSDK_NGX_D3D11_Shutdown1(device);
         ngxReady=false;
@@ -442,7 +612,12 @@ bool DlssUpscaler::Evaluate(ID3D11Device* device, ID3D11DeviceContext* context, 
         ~Restore() { context->SwapDeviceContextState(state,nullptr); }
     } restore{p.context.Get(),gameState.Get()};
 
-    if (!p.EnsureEye(e,mode_,colorFormat,rw,rh,od.Width,od.Height,dd.Width,dd.Height,error)) { Fail(error); return false; }
+    // Foveated: a crop of the eye's render, its share of each axis, in whole
+    // 16-pixel steps; off when the crop would be the whole eye.
+    const double axisShare=std::clamp(static_cast<double>(foveaArea_),0.1,1.0);
+    const unsigned cw=foveation::CropSize(rw,static_cast<float>(axisShare),16), ch=foveation::CropSize(rh,static_cast<float>(axisShare),16);
+    bool fovea=fovea_ && !p.foveaBroken && (cw<rw || ch<rh);
+    if (!p.EnsureEye(e,mode_,colorFormat,rw,rh,od.Width,od.Height,dd.Width,dd.Height,!fovea,error)) { Fail(error); return false; }
     const D3D11_BOX box{rx,ry,0,rx+rw,ry+rh,1};
     p.context->CopySubresourceRegion(e.colorIn.Get(),0,0,0,0,color,0,&box);
     p.context->CopyResource(e.depthCopy.Get(),depth);
@@ -482,10 +657,8 @@ bool DlssUpscaler::Evaluate(ID3D11Device* device, ID3D11DeviceContext* context, 
     p.context->CSSetUnorderedAccessViews(0,2,nullUavs,nullptr);
     p.context->CSSetShader(nullptr,nullptr,0);
 
-    NVSDK_NGX_D3D11_DLSS_Eval_Params eval{};
-    eval.Feature.pInColor=e.colorIn.Get();
-    // With sharpening, DLSS writes an intermediate that CAS then filters into
-    // the caller's output; without it, DLSS writes the output directly.
+    // With sharpening, DLSS (or the fovea's compose) writes an intermediate
+    // that CAS then filters into the caller's output; without it, the output.
     const bool sharpen=sharpness_>0.0f;
     if (sharpen) {
         D3D11_TEXTURE2D_DESC ud{};
@@ -498,22 +671,110 @@ bool DlssUpscaler::Evaluate(ID3D11Device* device, ID3D11DeviceContext* context, 
             if (FAILED(hr)) { error=Hex("CreateShaderResourceView(DLSS upscaled)",hr); Fail(error); return false; }
         }
     }
-    eval.Feature.pInOutput=sharpen ? static_cast<ID3D11Resource*>(e.upscaled.Get()) : output;
-    eval.pInDepth=e.depthOut.Get();
-    eval.pInMotionVectors=e.motion.Get();
-    // DLSS reads the offset as where the content moved: the negated sample offset.
-    eval.InJitterOffsetX=-input.jitter.x;
-    eval.InJitterOffsetY=-input.jitter.y;
-    eval.InRenderSubrectDimensions={rw,rh};
-    eval.InReset=reset ? 1 : 0;
-    eval.InMVScaleX=static_cast<float>(rw);
-    eval.InMVScaleY=static_cast<float>(rh);
-    const auto result=NGX_D3D11_EVALUATE_DLSS_EXT(p.context.Get(),e.feature,p.params,&eval);
-    if (NVSDK_NGX_FAILED(result)) { error=Hex("NGX_D3D11_EVALUATE_DLSS_EXT",result); Fail(error); return false; }
+    ID3D11Texture2D* const target=sharpen ? e.upscaled.Get() : output;
+
+    if (fovea) {
+        std::string why;
+        const unsigned cow=foveation::CropOutput(cw,rw,od.Width), coh=foveation::CropOutput(ch,rh,od.Height);
+        ComPtr<ID3D11UnorderedAccessView> targetUav;
+        if (!p.StartFovea(why) || !p.EnsureCrop(e,mode_,cw,ch,cow,coh,od.Format,why) ||
+            FAILED(device->CreateUnorderedAccessView(target,nullptr,&targetUav))) {
+            if (why.empty()) why="CreateUnorderedAccessView(DLSS compose target) failed";
+            p.foveaBroken=true;
+            foveaFallbacks_.fetch_add(1);
+            foveaWhy_=why;
+            fovea=false;
+            // The whole eye's feature, made now.
+            if (!p.EnsureEye(e,mode_,colorFormat,rw,rh,od.Width,od.Height,dd.Width,dd.Height,true,error)) { Fail(error); return false; }
+        } else {
+            const float gx=input.gazeValid ? input.gazeX : rw*.5f, gy=input.gazeValid ? input.gazeY : rh*.5f;
+            const auto place=foveation::PlaceCrop(e.crop,rw,rh,cw,ch,gx,gy,16,.25f);
+            const bool cropReset=reset || place.reset || !e.cropUsed;
+            if (cropReset) foveaResets_.fetch_add(1);
+            if (place.dx || place.dy) foveaMoves_.fetch_add(1);
+            CropMotionConstants mc{};
+            mc.origin[0]=place.ox; mc.origin[1]=place.oy;
+            mc.shift[0]=static_cast<float>(place.dx)/static_cast<float>(rw);
+            mc.shift[1]=static_cast<float>(place.dy)/static_cast<float>(rh);
+            mc.size[0]=cw; mc.size[1]=ch;
+            if (!p.Upload(p.cropMotionConstants.Get(),mc)) { error="Map(DLSS crop motion constants) failed"; return false; }
+            ID3D11ShaderResourceView* mv=e.motionView.Get();
+            ID3D11UnorderedAccessView* cmu=e.cropMotionUav.Get();
+            ID3D11Buffer* mcb=p.cropMotionConstants.Get();
+            p.context->CSSetShader(p.cropMotionShader.Get(),nullptr,0);
+            p.context->CSSetConstantBuffers(0,1,&mcb);
+            p.context->CSSetShaderResources(0,1,&mv);
+            p.context->CSSetUnorderedAccessViews(0,1,&cmu,nullptr);
+            p.context->Dispatch((cw+7)/8,(ch+7)/8,1);
+            p.context->CSSetShaderResources(0,1,&nullSrv);
+            p.context->CSSetUnorderedAccessViews(0,1,nullUavs,nullptr);
+
+            NVSDK_NGX_D3D11_DLSS_Eval_Params eval{};
+            eval.Feature.pInColor=e.colorIn.Get();
+            eval.Feature.pInOutput=e.cropOut.Get();
+            eval.pInDepth=e.depthOut.Get();
+            eval.pInMotionVectors=e.cropMotion.Get();
+            eval.InJitterOffsetX=-input.jitter.x;
+            eval.InJitterOffsetY=-input.jitter.y;
+            eval.InRenderSubrectDimensions={cw,ch};
+            eval.InColorSubrectBase={static_cast<unsigned>(place.ox),static_cast<unsigned>(place.oy)};
+            eval.InDepthSubrectBase=eval.InColorSubrectBase;
+            eval.InReset=cropReset ? 1 : 0;
+            eval.InMVScaleX=static_cast<float>(rw);
+            eval.InMVScaleY=static_cast<float>(rh);
+            const auto result=NGX_D3D11_EVALUATE_DLSS_EXT(p.context.Get(),e.cropFeature,p.params,&eval);
+            if (NVSDK_NGX_FAILED(result)) { error=Hex("NGX_D3D11_EVALUATE_DLSS_EXT(crop)",result); Fail(error); return false; }
+            e.cropUsed=true; e.wholeUsed=false;
+
+            ComposeConstants cc{};
+            cc.outSize[0]=static_cast<float>(od.Width); cc.outSize[1]=static_cast<float>(od.Height);
+            cc.jitter[0]=input.jitter.x; cc.jitter[1]=input.jitter.y;
+            cc.invRender[0]=1.f/rw; cc.invRender[1]=1.f/rh;
+            const unsigned cox=std::min(foveation::CropOutput(static_cast<unsigned>(place.ox),rw,od.Width),od.Width-cow);
+            const unsigned coy=std::min(foveation::CropOutput(static_cast<unsigned>(place.oy),rh,od.Height),od.Height-coh);
+            cc.crop[0]=static_cast<float>(cox); cc.crop[1]=static_cast<float>(coy);
+            cc.crop[2]=static_cast<float>(cow); cc.crop[3]=static_cast<float>(coh);
+            cc.feather=std::clamp(foveaFeather_,0.f,1.f)*static_cast<float>(std::min(cow,coh))*.5f;
+            cc.show=foveaShow_ ? 1.f : 0.f;
+            if (!p.Upload(p.composeConstants.Get(),cc)) { error="Map(DLSS compose constants) failed"; return false; }
+            ID3D11ShaderResourceView* sources[]{e.colorInView.Get(),e.cropOutView.Get()};
+            ID3D11UnorderedAccessView* tu=targetUav.Get();
+            ID3D11Buffer* ccb=p.composeConstants.Get();
+            ID3D11SamplerState* sampler=p.linear.Get();
+            p.context->CSSetShader(p.composeShader.Get(),nullptr,0);
+            p.context->CSSetConstantBuffers(0,1,&ccb);
+            p.context->CSSetShaderResources(0,2,sources);
+            p.context->CSSetSamplers(0,1,&sampler);
+            p.context->CSSetUnorderedAccessViews(0,1,&tu,nullptr);
+            p.context->Dispatch((od.Width+7)/8,(od.Height+7)/8,1);
+            ID3D11ShaderResourceView* nullSrvs[2]{};
+            p.context->CSSetShaderResources(0,2,nullSrvs);
+            p.context->CSSetUnorderedAccessViews(0,1,nullUavs,nullptr);
+            p.context->CSSetShader(nullptr,nullptr,0);
+            foveaCrops_.fetch_add(1);
+        }
+    }
+    if (!fovea) {
+        NVSDK_NGX_D3D11_DLSS_Eval_Params eval{};
+        eval.Feature.pInColor=e.colorIn.Get();
+        eval.Feature.pInOutput=target;
+        eval.pInDepth=e.depthOut.Get();
+        eval.pInMotionVectors=e.motion.Get();
+        // DLSS reads the offset as where the content moved: the negated sample offset.
+        eval.InJitterOffsetX=-input.jitter.x;
+        eval.InJitterOffsetY=-input.jitter.y;
+        eval.InRenderSubrectDimensions={rw,rh};
+        eval.InReset=(reset || !e.wholeUsed) ? 1 : 0;
+        eval.InMVScaleX=static_cast<float>(rw);
+        eval.InMVScaleY=static_cast<float>(rh);
+        const auto result=NGX_D3D11_EVALUATE_DLSS_EXT(p.context.Get(),e.feature,p.params,&eval);
+        if (NVSDK_NGX_FAILED(result)) { error=Hex("NGX_D3D11_EVALUATE_DLSS_EXT",result); Fail(error); return false; }
+        e.wholeUsed=true; e.cropUsed=false;
+    }
 
     if (sharpen) {
-        ComPtr<ID3D11UnorderedAccessView> target;
-        hr=device->CreateUnorderedAccessView(output,nullptr,&target);
+        ComPtr<ID3D11UnorderedAccessView> sharpenTarget;
+        hr=device->CreateUnorderedAccessView(output,nullptr,&sharpenTarget);
         if (FAILED(hr)) { error=Hex("CreateUnorderedAccessView(DLSS sharpen output)",hr); Fail(error); return false; }
         SharpenConstants sc{};
         sc.peak=-1.0f/(8.0f+(5.0f-8.0f)*sharpness_);
@@ -523,7 +784,7 @@ bool DlssUpscaler::Evaluate(ID3D11Device* device, ID3D11DeviceContext* context, 
         std::memcpy(mapped.pData,&sc,sizeof(sc));
         p.context->Unmap(p.sharpenConstants.Get(),0);
         ID3D11ShaderResourceView* source=e.upscaledView.Get();
-        ID3D11UnorderedAccessView* uav=target.Get();
+        ID3D11UnorderedAccessView* uav=sharpenTarget.Get();
         ID3D11Buffer* scb=p.sharpenConstants.Get();
         p.context->CSSetShader(p.sharpenShader.Get(),nullptr,0);
         p.context->CSSetConstantBuffers(0,1,&scb);
@@ -534,9 +795,18 @@ bool DlssUpscaler::Evaluate(ID3D11Device* device, ID3D11DeviceContext* context, 
         p.context->CSSetUnorderedAccessViews(0,1,nullUavs,nullptr);
         p.context->CSSetShader(nullptr,nullptr,0);
     }
+    (void)mapped;
     e.previousView=input.view;
     e.previousProjection=input.projection;
     e.historyValid=true;
     return true;
+}
+std::string DlssUpscaler::FoveaSummary() const {
+    char line[512];
+    std::snprintf(line,sizeof(line),"DLSS fovea on=%d crop=%.0f%% feather=%.0f%% crops=%llu resets=%llu moves=%llu fallbacks=%llu why=%s",
+        fovea_ ? 1 : 0,foveaArea_*100,foveaFeather_*100,static_cast<unsigned long long>(foveaCrops_.load()),
+        static_cast<unsigned long long>(foveaResets_.load()),static_cast<unsigned long long>(foveaMoves_.load()),
+        static_cast<unsigned long long>(foveaFallbacks_.load()),foveaWhy_.empty() ? "-" : foveaWhy_.c_str());
+    return line;
 }
 } // namespace kf2vr::adapter

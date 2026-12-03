@@ -176,6 +176,134 @@ inline void CapAtQuarter(Rings& rings) noexcept {
     if (rings.outer>Rate::R2x2) rings.outer=Rate::R2x2;
 }
 
+
+// ---- The gaze policy (the owner's BO3 mod, from his Cheeky layer) ----
+// A valid sample moves the smoothed point 1 - exp(-dt / smoothMs) of the way
+// (0: the sample itself); the raw point is the sample. Through an invalid one
+// (a blink, a lost pupil) both are held for holdMs, then glide back to
+// straight ahead (0, 0) over returnMs. Points are head-frame tangents.
+struct PolicyConfig { float smoothMs=50, holdMs=180, returnMs=250; };
+struct Policy {
+    bool has=false, returning=false;
+    double lastUpdateMs=0, lastValidMs=0;
+    float raw[2]{}, smooth[2]{}, retRaw[2]{}, retSmooth[2]{};
+};
+struct PolicyOut { bool rawValid=false, smoothValid=false, tracking=false; EyeGaze raw{}, smooth{}; };
+inline PolicyOut UpdatePolicy(Policy& p, const PolicyConfig& c, bool valid, float tx, float ty, double nowMs) noexcept {
+    PolicyOut o;
+    if (valid && std::isfinite(tx) && std::isfinite(ty)) {
+        if (!p.has) { p.raw[0]=p.smooth[0]=tx; p.raw[1]=p.smooth[1]=ty; p.has=true; }
+        else {
+            const double dt=std::max(nowMs-p.lastUpdateMs,0.0);
+            const double a=c.smoothMs<=0 ? 1.0 : 1.0-std::exp(-dt/c.smoothMs);
+            p.smooth[0]+=static_cast<float>(a*(tx-p.smooth[0])); p.smooth[1]+=static_cast<float>(a*(ty-p.smooth[1]));
+            p.raw[0]=tx; p.raw[1]=ty;
+        }
+        p.lastUpdateMs=nowMs; p.lastValidMs=nowMs; p.returning=false;
+        o.tracking=o.rawValid=o.smoothValid=true;
+        o.raw={p.raw[0],p.raw[1]}; o.smooth={p.smooth[0],p.smooth[1]};
+        return o;
+    }
+    if (!p.has) return o;
+    p.lastUpdateMs=nowMs;
+    const double since=std::max(nowMs-p.lastValidMs,0.0);
+    if (since<=c.holdMs) {
+        o.rawValid=o.smoothValid=true; o.raw={p.raw[0],p.raw[1]}; o.smooth={p.smooth[0],p.smooth[1]};
+        return o;
+    }
+    if (!p.returning) {
+        p.returning=true;
+        p.retRaw[0]=p.raw[0]; p.retRaw[1]=p.raw[1]; p.retSmooth[0]=p.smooth[0]; p.retSmooth[1]=p.smooth[1];
+    }
+    const float k=static_cast<float>(c.returnMs<=0 ? 1.0 : std::min((since-c.holdMs)/c.returnMs,1.0));
+    o.rawValid=o.smoothValid=k<1;
+    o.raw={p.retRaw[0]*(1-k),p.retRaw[1]*(1-k)}; o.smooth={p.retSmooth[0]*(1-k),p.retSmooth[1]*(1-k)};
+    if (k>=1) p.has=false; // Straight ahead again: the next valid sample starts afresh.
+    return o;
+}
+
+// ---- The foveated upscale's crop (DLSS on a crop around the gaze) ----
+// One axis's crop: share of the axis in whole steps, at least two steps, never
+// more than the axis.
+inline unsigned CropSize(unsigned axis, float share, unsigned step) noexcept {
+    if (step<1) step=1;
+    if (axis<2*step) return axis;
+    const float s=std::isfinite(share) ? std::clamp(share,0.f,1.f) : 1.f;
+    unsigned n=static_cast<unsigned>(std::lround(axis*s/step))*step;
+    n=std::max(n,2*step);
+    return std::min(n,axis);
+}
+// The crop's output size at the eye's own input-to-output scale.
+inline unsigned CropOutput(unsigned crop, unsigned inAxis, unsigned outAxis) noexcept {
+    if (!inAxis) return crop;
+    if (crop>=inAxis) return outAxis;
+    return static_cast<unsigned>(std::llround(static_cast<double>(crop)*outAxis/inAxis));
+}
+struct CropState { bool has=false; int ox=0, oy=0; };
+struct CropPlace { int ox=0, oy=0, dx=0, dy=0; bool reset=false; };
+// The origin for a centre: kept while within a step of the last (a dead zone
+// against tracker noise), else snapped to the step grid; inside the picture.
+inline int PlaceAxis(float centre, unsigned axis, unsigned crop, unsigned step, bool has, int last) noexcept {
+    const int hi=static_cast<int>(axis)-static_cast<int>(crop);
+    if (hi<=0) return 0;
+    const float want=centre-crop*.5f;
+    int o;
+    if (has && std::fabs(want-last)<static_cast<float>(step)) o=last;
+    else o=static_cast<int>(std::lround(want/step))*static_cast<int>(step);
+    return std::clamp(o,0,hi);
+}
+// The crop of cw x ch in an eye of iw x ih at the gaze pixel (gx, gy). A move
+// past jumpShare of the crop (or two steps) restarts DLSS's history; a smaller
+// one is carried in the motion vectors (dx, dy).
+inline CropPlace PlaceCrop(CropState& st, unsigned iw, unsigned ih, unsigned cw, unsigned ch, float gx, float gy,
+                           unsigned step, float jumpShare) noexcept {
+    CropPlace p;
+    step=std::max(step,1u);
+    if (!std::isfinite(gx) || !std::isfinite(gy)) { gx=iw*.5f; gy=ih*.5f; }
+    p.ox=PlaceAxis(gx,iw,cw,step,st.has,st.ox);
+    p.oy=PlaceAxis(gy,ih,ch,step,st.has,st.oy);
+    if (!st.has) p.reset=true;
+    else {
+        p.dx=p.ox-st.ox; p.dy=p.oy-st.oy;
+        const float lx=std::max(jumpShare*cw,2.f*step), ly=std::max(jumpShare*ch,2.f*step);
+        if (std::abs(p.dx)>lx || std::abs(p.dy)>ly) { p.reset=true; p.dx=p.dy=0; }
+    }
+    st.has=true; st.ox=p.ox; st.oy=p.oy;
+    return p;
+}
+// How much of the DLSS crop an output pixel centre takes: 1 inside, 0 outside,
+// a linear band of feather pixels inside its edge; no band where the crop
+// meets the eye's own edge. The compose shader is this, line for line.
+inline float CropWeight(float x, float y, float rx, float ry, float rw, float rh, float feather, unsigned ow, unsigned oh) noexcept {
+    if (x<rx || y<ry || x>=rx+rw || y>=ry+rh) return 0;
+    if (!(feather>0)) return 1;
+    float d=feather;
+    if (rx>0) d=std::min(d,x-rx);
+    if (ry>0) d=std::min(d,y-ry);
+    if (rx+rw<ow) d=std::min(d,rx+rw-x);
+    if (ry+rh<oh) d=std::min(d,ry+rh-y);
+    return std::clamp(d/feather,0.f,1.f);
+}
+
+// ---- The hidden area (the eye mask) in the VRS pattern ----
+// Tiles wholly inside one hidden rectangle (pixels) take value `hidden`, the
+// coarsest rate: nothing there is ever seen, but full-screen passes still
+// shade it.
+inline void MarkHidden(std::vector<std::uint8_t>& pattern, unsigned tilesW, unsigned tilesH, unsigned tile,
+                       const PixelRect* rects, std::size_t count, std::uint8_t hidden) {
+    for (std::size_t i=0;i<count;++i) {
+        const PixelRect& r=rects[i];
+        if (!(r.x1>r.x0) || !(r.y1>r.y0)) continue;
+        const unsigned x0=static_cast<unsigned>(std::max(0.f,std::ceil(r.x0/tile))), y0=static_cast<unsigned>(std::max(0.f,std::ceil(r.y0/tile)));
+        const unsigned x1=std::min(tilesW,static_cast<unsigned>(std::max(0.f,std::floor(r.x1/tile))));
+        const unsigned y1=std::min(tilesH,static_cast<unsigned>(std::max(0.f,std::floor(r.y1/tile))));
+        for (unsigned y=y0;y<y1;++y) for (unsigned x=x0;x<x1;++x) {
+            auto& cell=pattern[static_cast<std::size_t>(y)*tilesW+x];
+            if (cell!=0) cell=hidden; // A HUD panel's sharp tile stays sharp.
+        }
+    }
+}
+
 // The share of full-rate shading the pattern leaves inside the eye rects
 // (1: nothing saved), for the log.
 inline float ShadingShare(const Rings& rings, const std::vector<std::uint8_t>& pattern, const Eye* eyes,
@@ -188,7 +316,7 @@ inline float ShadingShare(const Rings& rings, const std::vector<std::uint8_t>& p
                 const std::size_t i=static_cast<std::size_t>(ty)*tilesW+tx;
                 if (i>=pattern.size()) continue;
                 const int ring=pattern[i];
-                const Rate rate=ring<rings.count ? rings.rate[ring] : rings.outer;
+                const Rate rate=ring<rings.count ? rings.rate[ring] : ring==rings.count ? rings.outer : Rate::R4x4;
                 full+=1; shaded+=1.0/Pixels(rate);
             }
     }

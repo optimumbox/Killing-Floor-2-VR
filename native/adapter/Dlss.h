@@ -55,6 +55,10 @@ struct DlssEyeInput {
     // sequential eye pass, (eye*width,0) for a single-pass stereo pair.
     unsigned renderX=0, renderY=0;
     unsigned renderWidth=0, renderHeight=0;
+    // Foveated upscale: where the eye looks, in the eye's render pixels
+    // (x right, y down from the eye's own corner); invalid: its centre.
+    float gazeX=0, gazeY=0;
+    bool gazeValid=false;
     bool valid=false;
 };
 
@@ -71,6 +75,16 @@ public:
     // DLSS 2.5.1+ ignores its own sharpness parameter, so this replaces it.
     void SetSharpness(float sharpness) noexcept { sharpness_=sharpness<0 ? 0.0f : (sharpness>1 ? 1.0f : sharpness); }
     float Sharpness() const noexcept { return sharpness_; }
+    // Foveated DLSS (the owner's BO3 mod): DLSS rebuilds only a crop around
+    // the gaze, axisShare of each axis of the eye; the rest is a bilinear
+    // upscale of the frame, blended over featherShare of the crop's half-size
+    // inside its edge. show: tint the periphery to see the crop. Startup only.
+    void ConfigureFovea(bool on, float axisShare, float featherShare, bool show) noexcept {
+        fovea_=on; foveaArea_=axisShare; foveaFeather_=featherShare; foveaShow_=show;
+    }
+    bool Fovea() const noexcept { return fovea_; }
+    // One line for the log: crops, resets, fallbacks.
+    std::string FoveaSummary() const;
     DlssMode Mode() const noexcept { return mode_; }
     // Requested and not failed. Read by the game thread to size the eye passes.
     bool Active() const noexcept { return mode_!=DlssMode::Off && !failed_.load(std::memory_order_acquire); }
@@ -94,6 +108,10 @@ private:
     DlssMode mode_=DlssMode::Off;
     std::atomic<bool> failed_{false};
     float sharpness_=0.0f;
+    bool fovea_=false, foveaShow_=false;
+    float foveaArea_=.5f, foveaFeather_=.2f;
+    std::atomic<std::uint64_t> foveaCrops_{0}, foveaResets_{0}, foveaMoves_{0}, foveaFallbacks_{0};
+    std::string foveaWhy_;
     std::string failure_;
 };
 } // namespace kf2vr::adapter

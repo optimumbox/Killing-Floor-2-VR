@@ -33,6 +33,9 @@ public:
     static constexpr unsigned kMaxFine=10;
     void Publish(const foveation::Eye (&eyes)[2], bool gazeValid, unsigned atlasWidth, unsigned atlasHeight,
                  const foveation::PixelRect* fine=nullptr, unsigned fineCount=0);
+    // Game thread: the lens's hidden area (the eye mask's rectangles, pixels),
+    // shaded at 4x4 whatever the rings say; generation moves when they change.
+    void SetHidden(std::vector<foveation::PixelRect> rects, std::uint64_t generation);
     // Any thread: the swapchain's back buffer (Canvas and the stock HUD draw
     // there), always shaded fully.
     void SetBackBuffer(ID3D11Resource* buffer) noexcept { backBuffer_.store(buffer,std::memory_order_release); }
@@ -53,6 +56,7 @@ private:
         unsigned atlasWidth=0, atlasHeight=0;
         foveation::PixelRect fine[kMaxFine]{};
         unsigned fineCount=0;
+        std::uint64_t hiddenGeneration=0;
         std::uint64_t serial=0;
     };
     bool Start(ID3D11DeviceContext* context);
@@ -70,6 +74,7 @@ private:
     // Game thread -> render thread.
     SRWLOCK lock_=SRWLOCK_INIT;
     Snapshot published_{};
+    std::vector<foveation::PixelRect> hidden_;
 
     // Render thread only.
     bool started_=false, failed_=false, on_=false, ratesSet_=false;
@@ -84,6 +89,8 @@ private:
     foveation::EyeGaze builtGaze_[2]{};
     bool builtValid_=false, dirty_=true;
     unsigned builtAtlas_[2]{};
+    std::uint64_t builtHidden_=0;
+    std::vector<foveation::PixelRect> hiddenCopy_;
     int builtFine_[kMaxFine][4]{}; unsigned builtFineCount_=0;
     std::atomic<ID3D11Resource*> backBuffer_{nullptr};
     ID3D11Resource* seenBackBuffer_=nullptr;

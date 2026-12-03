@@ -464,7 +464,8 @@ class Launcher(tk.Tk):
         fields[label] = (box, labels)
 
     def dlss_controls(self, grid, fields):
-        from workshop_loadout import VRS_MIN_DEGREES, VRS_MAX_DEGREES, VRS_DEFAULT_DEGREES, VRS_OUTSIDE_LABELS
+        from workshop_loadout import (VRS_MIN_DEGREES, VRS_MAX_DEGREES, VRS_DEFAULT_DEGREES, VRS_OUTSIDE_LABELS,
+                                      FOVEA_MIN_CROP, FOVEA_MAX_CROP, FOVEA_DEFAULT_CROP)
         # DLSS mode and sharpening, shared by Play solo, Host and Join.
         self.combo(grid, fields, "DLSS", {"off": "Off", "dlaa": "DLAA (full resolution)", "quality": "Quality",
                                           "balanced": "Balanced", "performance": "Performance",
@@ -485,6 +486,26 @@ class Launcher(tk.Tk):
         shown.pack(side="left", padx=(self.px(10), 0))
         show()
         fields["DLSS sharpness"] = (None, {})
+        row = len(fields)
+        self.foveated_dlss = tk.BooleanVar(value=getattr(self.saved, "foveated_dlss", False) is True)
+        ttk.Checkbutton(grid, text="Foveated DLSS (experimental): DLSS only where you look, cheaper elsewhere",
+                        variable=self.foveated_dlss).grid(row=row, column=1, sticky="w", pady=self.px(3))
+        fields["Foveated DLSS"] = (None, {})
+        row = len(fields)
+        self.label(grid, "DLSS AREA", "label", DIM).grid(row=row, column=0, sticky="w", pady=self.px(3))
+        area = tk.Frame(grid, bg=INK)
+        area.grid(row=row, column=1, sticky="w", pady=self.px(3))
+        self.fovea_crop = tk.IntVar(value=int(getattr(self.saved, "foveated_dlss_crop", None) or FOVEA_DEFAULT_CROP))
+        area_shown = self.label(area, "", "body")
+        def show_area(value=None):
+            amount = int(round(float(value if value is not None else self.fovea_crop.get())))
+            self.fovea_crop.set(amount)
+            area_shown.config(text=f"{amount}% of each side, around where you look")
+        ttk.Scale(area, from_=FOVEA_MIN_CROP, to=FOVEA_MAX_CROP, orient="horizontal", length=self.px(240),
+                  variable=self.fovea_crop, command=show_area).pack(side="left")
+        area_shown.pack(side="left", padx=(self.px(10), 0))
+        show_area()
+        fields["DLSS area"] = (None, {})
         row = len(fields)
         self.hide_bile_lens = tk.BooleanVar(value=getattr(self.saved, "hide_bile_lens", True) is not False)
         ttk.Checkbutton(grid, text="Hide Bloat bile screen splatter (large GPU saving)",
@@ -517,6 +538,11 @@ class Launcher(tk.Tk):
         fields["VRS sharp circle"] = (None, {})
         self.combo(grid, fields, "VRS outside the circle", VRS_OUTSIDE_LABELS,
                    getattr(self.saved, "eye_tracked_vrs_outside", None) or "quarter")
+        row = len(fields)
+        self.eye_mask = tk.BooleanVar(value=getattr(self.saved, "eye_mask", False) is True)
+        ttk.Checkbutton(grid, text="Eye mask (experimental): skip what the lenses hide; single-pass",
+                        variable=self.eye_mask).grid(row=row, column=1, sticky="w", pady=self.px(3))
+        fields["Eye mask"] = (None, {})
 
     def dlss_arguments(self, fields):
         return ["--dlss", self.pick(fields, "DLSS"), "--dlss-sharpness", str(int(self.dlss_sharpness.get())),
@@ -524,7 +550,10 @@ class Launcher(tk.Tk):
                 "--hide-blood-lens" if self.hide_blood_lens.get() else "--no-hide-blood-lens",
                 "--eye-tracked-vrs" if self.eye_tracked_vrs.get() else "--no-eye-tracked-vrs",
                 "--eye-tracked-vrs-degrees", str(int(self.vrs_degrees.get())),
-                "--eye-tracked-vrs-outside", self.pick(fields, "VRS outside the circle")]
+                "--eye-tracked-vrs-outside", self.pick(fields, "VRS outside the circle"),
+                "--foveated-dlss" if self.foveated_dlss.get() else "--no-foveated-dlss",
+                "--foveated-dlss-crop", str(int(self.fovea_crop.get())),
+                "--eye-mask" if self.eye_mask.get() else "--no-eye-mask"]
 
     @staticmethod
     def pick(fields, label):

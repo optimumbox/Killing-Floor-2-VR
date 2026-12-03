@@ -2,6 +2,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 #include "kf2vr/xr/XrBackend.h"
 struct ID3D11Device;
 struct ID3D11DeviceContext;
@@ -37,6 +38,8 @@ struct RuntimeInfo {
     // XR_EXT_eye_gaze_interaction: offered by the runtime, and the headset's
     // own answer (XrSystemEyeGazeInteractionPropertiesEXT).
     bool eyeGazeExtension=false, eyeGazeSupported=false;
+    // XR_KHR_visibility_mask: offered by the runtime and enabled.
+    bool visibilityMaskExtension=false;
 };
 struct FrameCounters {
     std::uint64_t begun=0, ended=0, submitted=0, invalidViews=0, focusLosses=0, referenceSpaceChanges=0;
@@ -89,6 +92,9 @@ public:
     SessionState State() const;
     const std::string& LastError() const;
     const RuntimeInfo& Info() const;
+    // The lens's hidden area for one eye (0 left, 1 right) as triangles, x,y
+    // tangents per vertex (y up). True with an empty list: the runtime has none.
+    bool VisibilityMask(unsigned eye, std::vector<float>& tangents) const;
     const FrameCounters& Counters() const;
 private:
     struct Impl;

@@ -73,6 +73,17 @@ void GazeVrs::Publish(const fov::Eye (&eyes)[2], bool gazeValid, unsigned atlasW
     ReleaseSRWLockExclusive(&lock_);
 }
 
+void GazeVrs::SetHidden(std::vector<fov::PixelRect> rects, std::uint64_t generation) {
+    if (!enabled_) return;
+    AcquireSRWLockExclusive(&lock_);
+    if (published_.hiddenGeneration!=generation) {
+        hidden_=std::move(rects);
+        published_.hiddenGeneration=generation;
+        ++published_.serial;
+    }
+    ReleaseSRWLockExclusive(&lock_);
+}
+
 bool GazeVrs::Fail(const std::string& why) {
     failed_=true;
     AcquireSRWLockExclusive(&lock_); why_=why; ReleaseSRWLockExclusive(&lock_);
@@ -127,6 +138,7 @@ bool GazeVrs::ApplyRates(ID3D11DeviceContext* context, bool on) {
     for (auto& entry:rate.table) entry=NvRate(fov::Rate::R1x1);
     for (int i=0;i<rings_.count;++i) rate.table[i]=NvRate(rings_.rate[i]);
     rate.table[rings_.count]=NvRate(rings_.outer);
+    rate.table[rings_.count+1]=NvRate(fov::Rate::R4x4); // The lens's hidden area.
     NvViewportRate* one=on ? &rate : nullptr;
     int status=kIncompatibleStruct;
     if (ratesLayout_!=24) {
@@ -221,6 +233,12 @@ void GazeVrs::Rebuild(ID3D11DeviceContext* context, const Snapshot& snapshot, un
     for (auto& eye:eyes) eye.gaze=fov::ClampToField(eye.gaze,eye.field);
     fov::BuildPattern(rings_,eyes,2,tilesW,tilesH,kTile,pattern_);
     fov::ForceFine(pattern_,tilesW,tilesH,kTile,snapshot.fine,snapshot.fineCount);
+    if (builtHidden_!=snapshot.hiddenGeneration) {
+        AcquireSRWLockShared(&lock_); hiddenCopy_=hidden_; ReleaseSRWLockShared(&lock_);
+        builtHidden_=snapshot.hiddenGeneration;
+    }
+    fov::MarkHidden(pattern_,tilesW,tilesH,kTile,hiddenCopy_.data(),hiddenCopy_.size(),
+        static_cast<std::uint8_t>(rings_.count+1));
     builtFineCount_=snapshot.fineCount;
     for (unsigned i=0;i<snapshot.fineCount;++i) {
         const auto& r=snapshot.fine[i];
@@ -252,7 +270,7 @@ void GazeVrs::Targets(ID3D11DeviceContext* context, UINT count, ID3D11RenderTarg
     if (snapshot.serial!=builtSerial_) {
         builtSerial_=snapshot.serial;
         bool moved=builtValid_!=snapshot.gazeValid || builtAtlas_[0]!=snapshot.atlasWidth ||
-            builtAtlas_[1]!=snapshot.atlasHeight;
+            builtAtlas_[1]!=snapshot.atlasHeight || builtHidden_!=snapshot.hiddenGeneration;
         for (int e=0;e<2 && !moved;++e) {
             const auto g=fov::ClampToField(snapshot.eyes[e].gaze,snapshot.eyes[e].field);
             moved=fov::CosBetween(g,builtGaze_[e])<kMoveCos;

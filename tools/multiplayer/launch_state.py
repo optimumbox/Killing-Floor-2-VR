@@ -38,7 +38,7 @@ def resolve_game_root(game_root, package_root):
 
 def selections(vr=None):
     args = SimpleNamespace(host=True, vr=True, map=None, difficulty=None, game_length=None,
-                           vr_quality=None, inventory_focus=None, mods=None, damage_popups=None, portal_gun=None, threaded_render=None, single_pass=None, hbao=None, reflections=None, workshop_desktop=None, open_server=None, dlss=None, dlss_sharpness=None, hide_bile_lens=None, hide_blood_lens=None, eye_tracked_vrs=None, eye_tracked_vrs_degrees=None, eye_tracked_vrs_outside=None,
+                           vr_quality=None, inventory_focus=None, mods=None, damage_popups=None, portal_gun=None, threaded_render=None, single_pass=None, hbao=None, reflections=None, workshop_desktop=None, open_server=None, dlss=None, dlss_sharpness=None, hide_bile_lens=None, hide_blood_lens=None, eye_tracked_vrs=None, eye_tracked_vrs_degrees=None, eye_tracked_vrs_outside=None, foveated_dlss=None, foveated_dlss_crop=None, eye_mask=None,
                            test_map_players=None, test_map=False, mode_requested=vr is not None,
                            replay_teammate=False, avatar_preview=False)
     if vr is not None:

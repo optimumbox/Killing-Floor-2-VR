@@ -66,6 +66,7 @@
 #include "VmSampleTiming.h"
 #include "RPGBackBlast.h"
 #include "GazeVrs.h"
+#include "EyeMask.h"
 #include "ProjectileToss.h"
 #include "MenuPointerInput.h"
 #include "MenuNativeLayout.h"
@@ -161,6 +162,20 @@ ULONGLONG nextEyeCapture=0;
 // the rings ("14:1x1,26:2x2,2x4").
 adapter::GazeVrs gazeVrs;
 std::uint64_t gazeVrsPairs=0;
+// KF2VR_EYE_MASK=1 (single-pass only): the lens's hidden area filled into the
+// scene depth after each clear (KF2VR_EYE_MASK_CORNERS: the made-up lens's
+// radius, percent of the eye's farthest side, when the runtime gives no mesh).
+adapter::EyeMask eyeMask;
+std::vector<float> eyeMaskMeshes[2];
+unsigned eyeMaskQueries=0;
+ULONGLONG nextEyeMaskQuery=0;
+// Where the eyes look, through blinks: held 180 ms, then back to straight
+// ahead over 250 ms (the owner's BO3 policy). The raw point drives VRS; the
+// smoothed one (50 ms) places the foveated DLSS crop.
+adapter::foveation::Policy gazePolicy;
+adapter::foveation::PolicyConfig gazePolicyConfig;
+float dlssGazePixel[2][2]{};
+bool dlssGazeValid=false;
 void SplitBeforeEye(unsigned eye);
 void SplitAfterEye(unsigned eye);
 // KF2VR_HIDE_BILE_LENS=1: skip the Bloat bile camera-lens particles, a
@@ -2512,7 +2527,8 @@ void SplitAfterEye(unsigned eye) {
 // eye's own orientation (the runtime may cant the eyes) turns it into that
 // eye's tangents, the same tangents its projection was built from.
 void PublishGazeVrs() {
-    if (!gazeVrs.Enabled() || !demo->stereo.LastPairValid()) return;
+    dlssGazeValid=false;
+    if (!(gazeVrs.Enabled() || eyeMask.Enabled() || dlss.Fovea()) || !demo->stereo.LastPairValid()) return;
     const auto& atlas=demo->stereo.LastAtlas();
     const auto& f=demo->frame;
     if (!f.viewsValid || !atlas.left.width || !atlas.left.height) return;
@@ -2524,14 +2540,35 @@ void PublishGazeVrs() {
     eyes[1].rect={atlas.right.x,atlas.right.y,atlas.right.width,atlas.right.height};
     eyes[0].field=field(f.eyeLeft.fov);
     eyes[1].field=field(f.eyeRight.fov);
-    bool gaze=f.gazeValid && f.headPoseValid && f.eyeLeft.poseValid && f.eyeRight.poseValid;
-    if (gaze) {
-        const kf2vr::Vec3 inTracking=f.head.rot.Rotate(f.gazeInHead);
-        const kf2vr::Quat eyeRot[2]{f.eyeLeft.pose.rot,f.eyeRight.pose.rot};
-        for (int e=0;e<2 && gaze;++e) {
-            const kf2vr::Vec3 d=eyeRot[e].Conjugate().Rotate(inTracking);
-            gaze=adapter::foveation::DirectionToTangents(d.x,d.y,d.z,eyes[e].gaze);
+    // The gaze in the head's tangents, through the blink policy.
+    const bool posed=f.headPoseValid && f.eyeLeft.poseValid && f.eyeRight.poseValid;
+    adapter::foveation::EyeGaze sample{};
+    const bool sampled=f.gazeValid && posed &&
+        adapter::foveation::DirectionToTangents(f.gazeInHead.x,f.gazeInHead.y,f.gazeInHead.z,sample);
+    const double nowMs=static_cast<double>(GetTickCount64());
+    const auto policy=adapter::foveation::UpdatePolicy(gazePolicy,gazePolicyConfig,sampled,sample.tx,sample.ty,nowMs);
+    const kf2vr::Quat eyeRot[2]{f.eyeLeft.pose.rot,f.eyeRight.pose.rot};
+    // A head-frame tangent point into one eye's own tangents.
+    const auto intoEye=[&](adapter::foveation::EyeGaze g, int e, adapter::foveation::EyeGaze& out) {
+        const float n=1.f/std::sqrt(g.tx*g.tx+g.ty*g.ty+1.f);
+        const kf2vr::Vec3 inTracking=f.head.rot.Rotate(kf2vr::Vec3{g.tx*n,g.ty*n,-n});
+        const kf2vr::Vec3 d=eyeRot[e].Conjugate().Rotate(inTracking);
+        return adapter::foveation::DirectionToTangents(d.x,d.y,d.z,out);
+    };
+    bool gaze=posed && policy.rawValid;
+    for (int e=0;e<2 && gaze;++e) gaze=intoEye(policy.raw,e,eyes[e].gaze);
+    // The foveated DLSS crop's centre, in each eye's render pixels.
+    if (posed && policy.smoothValid) {
+        bool ok=true;
+        for (int e=0;e<2 && ok;++e) {
+            adapter::foveation::EyeGaze g{};
+            ok=intoEye(policy.smooth,e,g);
+            if (!ok) break;
+            g=adapter::foveation::ClampToField(g,eyes[e].field);
+            const adapter::foveation::EyeRect local{0,0,eyes[e].rect.width,eyes[e].rect.height};
+            adapter::foveation::TangentsToPixel(g,local,eyes[e].field,dlssGazePixel[e][0],dlssGazePixel[e][1]);
         }
+        dlssGazeValid=ok;
     }
     // The spatial HUD's panels are drawn in the scene: each eye's view of
     // each panel (its bounds, a tenth wider) keeps every pixel.
@@ -2564,8 +2601,28 @@ void PublishGazeVrs() {
         }
     }
     const unsigned atlasWidth=atlas.right.x+atlas.right.width, atlasHeight=atlas.left.y+atlas.left.height;
-    gazeVrs.Publish(eyes,gaze,atlasWidth,atlasHeight,fine,fineCount);
-    if (++gazeVrsPairs==90 || gazeVrsPairs%2700==0) Log("%s",gazeVrs.Summary().c_str());
+    // The lens's own mesh, asked for a few times (the runtime may not have it
+    // at the first frame); none: the made-up round lens.
+    if (eyeMask.Enabled()) {
+        const ULONGLONG now=GetTickCount64();
+        if (eyeMaskMeshes[0].empty() && eyeMaskQueries<5 && now>=nextEyeMaskQuery) {
+            nextEyeMaskQuery=now+3000;
+            ++eyeMaskQueries;
+            std::vector<float> mesh[2];
+            const bool asked=demo->backend.VisibilityMask(0,mesh[0]) && demo->backend.VisibilityMask(1,mesh[1]);
+            Log("EyeMask runtime mesh query=%u extension=%d answered=%d triangles=%zu/%zu",eyeMaskQueries,
+                demo->backend.Info().visibilityMaskExtension ? 1 : 0,asked ? 1 : 0,mesh[0].size()/6,mesh[1].size()/6);
+            if (asked && !mesh[0].empty() && !mesh[1].empty()) { eyeMaskMeshes[0]=mesh[0]; eyeMaskMeshes[1]=mesh[1]; }
+        }
+        eyeMask.Publish(eyes,eyeMaskMeshes,atlasWidth,atlasHeight);
+        if (gazeVrs.Enabled()) gazeVrs.SetHidden(eyeMask.HiddenRects(),eyeMask.HiddenGeneration());
+    }
+    if (gazeVrs.Enabled()) gazeVrs.Publish(eyes,gaze,atlasWidth,atlasHeight,fine,fineCount);
+    if (++gazeVrsPairs==90 || gazeVrsPairs%2700==0) {
+        if (gazeVrs.Enabled()) Log("%s",gazeVrs.Summary().c_str());
+        if (eyeMask.Enabled()) Log("%s",eyeMask.Summary().c_str());
+        if (dlss.Fovea()) Log("%s gaze=%d",dlss.FoveaSummary().c_str(),dlssGazeValid ? 1 : 0);
+    }
 }
 // Single-pass stereo: both eyes from one submission, side by side.
 void QueuePairSnapshot() {
@@ -2582,6 +2639,8 @@ void QueuePairSnapshot() {
             input.projection=demo->stereo.LastPair()[eye].projection;
             input.jitter=dlssJitter;
             input.renderX=eye*eyeWidth; input.renderWidth=eyeWidth; input.renderHeight=atlas.left.height;
+            input.gazeValid=dlssGazeValid;
+            input.gazeX=dlssGazePixel[eye][0]; input.gazeY=dlssGazePixel[eye][1];
             input.valid=true;
         }
         outputWidth=adapter::ScaledEyeExtent(demo->backend.RecommendedWidth(),eyeRenderPercent);
@@ -3413,6 +3472,8 @@ void STDMETHODCALLTYPE HookClearDepth(ID3D11DeviceContext* context,ID3D11DepthSt
         Log("Foreground world depth preserved count=%llu",static_cast<unsigned long long>(preservedForegroundDepth));
     if (!flags) return;
     originalClearDepth(context,view,flags,depth,stencil);
+    if ((flags&D3D11_CLEAR_DEPTH) && eyeMask.Enabled() && context==gameContext && OnRenderCommandThread())
+        eyeMask.AfterClear(context,view,depth,nullptr,originalSetTargets,originalDraw);
 }
 // D3D11 RHIClear (0xcb60e0, RHI slot 0x7b8: rhi, bClearColor, color, bClearDepth,
 // depth, bClearStencil, stencil) clears with ClearDepthStencilView only when the
@@ -3440,7 +3501,16 @@ void HookRhiClear(void* rhi,std::uint32_t clearColor,const float* color,std::uin
             if (!clearColor && !clearStencil) return;
         }
     }
+    // The clear quad covers the viewport: the eye mask goes into the eyes it covered.
+    ComPtr<ID3D11DepthStencilView> masked;
+    D3D11_VIEWPORT viewport{}; UINT viewports=1;
+    if (clearDepth && eyeMask.Enabled() && gameContext && OnRenderCommandThread()) {
+        gameContext->OMGetRenderTargets(0,nullptr,&masked);
+        gameContext->RSGetViewports(&viewports,&viewport);
+    }
     originalRhiClear(rhi,clearColor,color,clearDepth,depth,clearStencil,stencil);
+    if (masked && viewports==1)
+        eyeMask.AfterClear(gameContext,masked.Get(),depth,&viewport,originalSetTargets,originalDraw);
 }
 void STDMETHODCALLTYPE HookClearColor(ID3D11DeviceContext* context,ID3D11RenderTargetView* view,const FLOAT* rgba) {
     if (!OnHudRenderThread() && rgba && rgba[0]==0 && rgba[1]==0 && rgba[2]==0 && rgba[3]==0 && view &&
@@ -4307,8 +4377,27 @@ bool InstallHooks(HINSTANCE module) {
                 std::string text;
                 for (int i=0;i<parsed.count;++i) text+=std::to_string(static_cast<int>(parsed.degrees[i]))+":"+adapter::foveation::Name(parsed.rate[i])+",";
                 text+=adapter::foveation::Name(parsed.outer);
-                Log("GazeVrs on centre=%s rings=%s upscalerCap=%d passes=colour+scene hudSharp=1",
-                    fixed ? "fixed" : "gaze",text.c_str(),upscaling ? 1 : 0);
+                Log("GazeVrs on centre=%s rings=%s upscalerCap=%d passes=colour+scene hudSharp=1 blinkHoldMs=%.0f returnMs=%.0f",
+                    fixed ? "fixed" : "gaze",text.c_str(),upscaling ? 1 : 0,gazePolicyConfig.holdMs,gazePolicyConfig.returnMs);
+            }
+        }
+        {
+            wchar_t text[16]{};
+            const DWORD length=GetEnvironmentVariableW(L"KF2VR_EYE_MASK",text,16);
+            const bool requested=length && length<16 && (_wcsicmp(text,L"1")==0 || _wcsicmp(text,L"on")==0);
+            float corners=100;
+            wchar_t cornerText[16]{};
+            const DWORD cornerLength=GetEnvironmentVariableW(L"KF2VR_EYE_MASK_CORNERS",cornerText,16);
+            if (cornerLength && cornerLength<16) {
+                wchar_t* end=nullptr;
+                const long value=std::wcstol(cornerText,&end,10);
+                if (end && *end==0 && value>=0 && value<=200) corners=static_cast<float>(value);
+                else Log("EyeMask corners refused: expected an integer from 0 to 200");
+            }
+            if (requested && !singlePass) Log("EyeMask requested without single-pass stereo; off");
+            else if (requested) {
+                eyeMask.Configure(true,corners);
+                Log("EyeMask on corners=%.0f%% (runtime mesh first, else a round lens) vrsHidden=4x4",corners);
             }
         }
         singlePassSplit=singlePass && wcsstr(GetCommandLineW(),L"-kf2vr-sp-split")!=nullptr;
@@ -4456,6 +4545,32 @@ DWORD WINAPI AdapterMain(void* parameter) {
         }
         Log("DLSS revision=2 mode=%s sharpness=%.2f ngxDirectory=%ls",adapter::DlssModeName(mode),dlss.Sharpness(),
             ngxDirectory.c_str());
+        {
+            wchar_t text[16]{};
+            const DWORD length=GetEnvironmentVariableW(L"KF2VR_DLSS_FOVEA",text,16);
+            const bool on=mode!=adapter::DlssMode::Off && length && length<16 && (_wcsicmp(text,L"1")==0 || _wcsicmp(text,L"on")==0);
+            long crop=50, feather=20;
+            wchar_t number[16]{};
+            DWORD numberLength=GetEnvironmentVariableW(L"KF2VR_DLSS_FOVEA_CROP",number,16);
+            if (numberLength && numberLength<16) {
+                wchar_t* end=nullptr; const long value=std::wcstol(number,&end,10);
+                if (end && *end==0 && value>=20 && value<=100) crop=value;
+                else Log("DLSS fovea crop refused: expected an integer from 20 to 100");
+            }
+            numberLength=GetEnvironmentVariableW(L"KF2VR_DLSS_FOVEA_FEATHER",number,16);
+            if (numberLength && numberLength<16) {
+                wchar_t* end=nullptr; const long value=std::wcstol(number,&end,10);
+                if (end && *end==0 && value>=0 && value<=100) feather=value;
+                else Log("DLSS fovea feather refused: expected an integer from 0 to 100");
+            }
+            const DWORD showLength=GetEnvironmentVariableW(L"KF2VR_DLSS_FOVEA_SHOW",text,16);
+            const bool show=showLength && showLength<16 && _wcsicmp(text,L"1")==0;
+            if (on) {
+                dlss.ConfigureFovea(true,crop/100.f,feather/100.f,show);
+                Log("DLSS fovea on crop=%ld%% of each axis feather=%ld%% show=%d smoothMs=%.0f",crop,feather,show ? 1 : 0,
+                    gazePolicyConfig.smoothMs);
+            }
+        }
         wchar_t bileText[4]{};
         const auto bileLength=GetEnvironmentVariableW(L"KF2VR_HIDE_BILE_LENS",bileText,4);
         hideBileLens=bileLength==1 && bileText[0]==L'1';

@@ -1,4 +1,5 @@
 #include "../Foveation.h"
+#include "../EyeMask.h"
 
 #include <cmath>
 #include <cstdio>
@@ -90,6 +91,75 @@ int main() {
     CapAtQuarter(capped);
     Expect(capped.rate[0]==Rate::R1x1 && capped.rate[1]==Rate::R2x2 && capped.outer==Rate::R2x2,"capped at 2x2");
     Expect(DefaultRings().degrees[0]==20 && DefaultRings().outer==Rate::R2x2,"default rings");
+
+    // Blink policy: smoothing, the hold through a blink, the glide back.
+    {
+        Policy pol; PolicyConfig c;
+        auto o=UpdatePolicy(pol,c,true,.4f,.2f,0);
+        Expect(o.tracking && Near(o.raw.tx,.4f) && Near(o.smooth.tx,.4f),"the first sample is taken as is");
+        o=UpdatePolicy(pol,c,true,0,0,50);
+        Expect(Near(o.raw.tx,0) && Near(o.smooth.tx,.4*std::exp(-1.0),1e-3),"smoothed by 1-exp(-dt/50)");
+        const float held=o.smooth.tx;
+        o=UpdatePolicy(pol,c,false,0,0,150);
+        Expect(o.rawValid && !o.tracking && Near(o.smooth.tx,held) && Near(o.raw.tx,0),"held through a blink");
+        UpdatePolicy(pol,c,true,.5f,.5f,200);
+        o=UpdatePolicy(pol,c,false,0,0,200+180);
+        Expect(o.rawValid && Near(o.raw.tx,.5f),"still held at 180 ms");
+        o=UpdatePolicy(pol,c,false,0,0,200+180+125);
+        Expect(o.rawValid && Near(o.raw.tx,.25f,1e-3),"half way back at 125 ms of the return");
+        o=UpdatePolicy(pol,c,false,0,0,200+180+250);
+        Expect(!o.rawValid && Near(o.raw.tx,0),"straight ahead after the return");
+        o=UpdatePolicy(pol,c,true,.3f,0,700);
+        Expect(o.tracking && Near(o.smooth.tx,.3f),"tracking again starts afresh");
+    }
+    // The fovea's crop: size, place, dead zone, jumps, weight.
+    {
+        Expect(CropSize(2688,.5f,16)==1344 && CropSize(20,.5f,16)==20 && CropSize(100,.01f,16)==32,"crop sizes");
+        Expect(CropOutput(1344,1792,2688)==2016 && CropOutput(1792,1792,2688)==2688,"crop output at the eye's scale");
+        CropState st;
+        auto pl=PlaceCrop(st,1000,1000,400,400,500,500,16,.25f);
+        Expect(pl.reset && pl.ox==304 && pl.oy==304,"first place resets, centred, on the step grid");
+        pl=PlaceCrop(st,1000,1000,400,400,510,495,16,.25f);
+        Expect(!pl.reset && pl.ox==304 && pl.dx==0 && pl.dy==0,"inside the dead zone it stays");
+        pl=PlaceCrop(st,1000,1000,400,400,560,500,16,.25f);
+        Expect(!pl.reset && pl.ox==368 && pl.dx==64,"a small move is carried in the motion");
+        pl=PlaceCrop(st,1000,1000,400,400,950,500,16,.25f);
+        Expect(pl.reset && pl.ox==600 && pl.dx==0,"a jump restarts the history, kept inside the picture");
+        Expect(Near(CropWeight(500,500,300,300,400,400,40,1000,1000),1) && Near(CropWeight(310,500,300,300,400,400,40,1000,1000),.25f) &&
+            Near(CropWeight(299,500,300,300,400,400,40,1000,1000),0),"crop weight band");
+        Expect(Near(CropWeight(5,500,0,300,400,400,40,1000,1000),1),"no band at the eye's own edge");
+    }
+    // The hidden area in the VRS pattern: only whole tiles, HUD tiles stay sharp.
+    {
+        std::vector<std::uint8_t> h(8,1);
+        h[1]=0;
+        const PixelRect hidden[1]{{0,0,40,16}};
+        MarkHidden(h,4,2,16,hidden,1,3);
+        Expect(At(h,4,0,0)==3 && At(h,4,1,0)==0 && At(h,4,2,0)==1 && At(h,4,0,1)==1,"hidden tiles are 4x4, partial tiles not");
+        Rings flat; flat.count=1; flat.degrees[0]=90; flat.rate[0]=Rate::R1x1; flat.outer=Rate::R2x2;
+        Eye e2[2]; e2[0].rect={0,0,32,32}; e2[1].rect={32,0,32,32};
+        std::vector<std::uint8_t> all(8,2);
+        Expect(Near(ShadingShare(flat,all,e2,2,4,16),1.0/16),"hidden index counts as 4x4");
+    }
+    // The eye mask's geometry.
+    {
+        using kf2vr::adapter::eyemask::Build;
+        const EyeField f{-1.2f,1.f,1.1f,-1.2f};
+        auto b=Build(f,{},100);
+        Expect(b.circle && !b.meshUsed && b.why.empty() && b.share>0.05f && b.share<0.3f,"round lens hides the corners only");
+        Expect(!b.rects.empty() && b.clip.size()%6==0,"round lens as quads and rects");
+        bool inside=true;
+        for (float v:b.clip) if (v<-1.0001f || v>1.0001f) inside=false;
+        Expect(inside,"the fill stays in the eye's rect");
+        Expect(Build(f,{},0).clip.empty(),"corners 0: nothing filled");
+        Expect(Build(f,{},20).clip.empty() && !Build(f,{},20).why.empty(),"a mask over half the picture is refused");
+        const std::vector<float> mesh{-1.2f,1.1f,-0.8f,1.1f,-1.2f,0.7f};
+        b=Build(f,mesh,100);
+        Expect(b.meshUsed && !b.circle && b.clip.size()==6 && b.rects.empty() && Near(b.clip[0],-1) && Near(b.clip[1],1),"runtime mesh used");
+        const std::vector<float> wrong{-30,1,0,1,-30,0};
+        b=Build(f,wrong,100);
+        Expect(!b.meshUsed && b.circle && !b.why.empty(),"a mesh in other units falls back to the round lens");
+    }
 
     if (failures) { std::printf("%d failure(s)\n",failures); return 1; }
     std::printf("foveation: all passed\n");
