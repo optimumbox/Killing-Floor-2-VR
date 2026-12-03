@@ -42,13 +42,14 @@ struct Rings {
     Rate rate[8]{};
     Rate outer=Rate::R1x1;
 };
-// The default: every pixel inside 14 degrees, a quarter of the shading out
-// to 26, an eighth beyond (BO3's and ARGENT's defaults).
+// The default: every pixel inside 20 degrees, half the shading out to 35, a
+// quarter beyond. (BO3's 14:1x1,26:2x2,2x4 shaded under a fifth of a
+// wide-field headset's pixels: too soft in KF2.)
 inline Rings DefaultRings() noexcept {
     Rings r; r.count=2;
-    r.degrees[0]=14; r.rate[0]=Rate::R1x1;
-    r.degrees[1]=26; r.rate[1]=Rate::R2x2;
-    r.outer=Rate::R2x4;
+    r.degrees[0]=20; r.rate[0]=Rate::R1x1;
+    r.degrees[1]=35; r.rate[1]=Rate::R2x1;
+    r.outer=Rate::R2x2;
     return r;
 }
 // "14:1x1,26:2x2,2x4": rings in increasing degrees within (0, 90], the last
@@ -152,6 +153,29 @@ inline void BuildPattern(const Rings& rings, const Eye* eyes, unsigned eyeCount,
         }
     }
 }
+// A pixel rectangle of the target (x right, y down) shaded at the innermost
+// ring's rate whatever the gaze: the spatial HUD's panels, so text you read
+// from the corner of your eye stays sharp.
+struct PixelRect { float x0=0, y0=0, x1=0, y1=0; };
+inline void ForceFine(std::vector<std::uint8_t>& pattern, unsigned tilesW, unsigned tilesH, unsigned tile,
+                      const PixelRect* rects, unsigned count) {
+    for (unsigned i=0;i<count;++i) {
+        const PixelRect& r=rects[i];
+        if (!(r.x1>r.x0) || !(r.y1>r.y0)) continue;
+        const unsigned x0=static_cast<unsigned>(std::max(0.f,r.x0))/tile, y0=static_cast<unsigned>(std::max(0.f,r.y0))/tile;
+        const unsigned x1=std::min(tilesW,static_cast<unsigned>(std::max(0.f,std::ceil(r.x1/tile))));
+        const unsigned y1=std::min(tilesH,static_cast<unsigned>(std::max(0.f,std::ceil(r.y1/tile))));
+        for (unsigned y=y0;y<y1;++y) for (unsigned x=x0;x<x1;++x) pattern[static_cast<std::size_t>(y)*tilesW+x]=0;
+    }
+}
+// Never coarser than 2x2 (a quarter): an upscaler (DLSS below DLAA) already
+// renders fewer pixels than it shows, and coarser blocks are past what it
+// can rebuild.
+inline void CapAtQuarter(Rings& rings) noexcept {
+    for (int i=0;i<rings.count;++i) if (rings.rate[i]>Rate::R2x2) rings.rate[i]=Rate::R2x2;
+    if (rings.outer>Rate::R2x2) rings.outer=Rate::R2x2;
+}
+
 // The share of full-rate shading the pattern leaves inside the eye rects
 // (1: nothing saved), for the log.
 inline float ShadingShare(const Rings& rings, const std::vector<std::uint8_t>& pattern, const Eye* eyes,

@@ -28,7 +28,7 @@ import game_install
 from workshop_map import MAP_NAME, ensure_map, add_map_path, receipt as map_receipt
 from launch_menu import (DIFFICULTIES, LENGTHS, host_url, installed_maps,
                          installed_solo_maps, resolve_solo_map, choose_options)
-from workshop_loadout import (parse_mods, load_preferences, save_preferences, save_dlss_preferences, prepare_content,
+from workshop_loadout import (VRS_MIN_DEGREES, VRS_MAX_DEGREES, VRS_DEFAULT_DEGREES, VRS_OUTSIDE_LABELS, vrs_rings, parse_mods, load_preferences, save_preferences, save_dlss_preferences, prepare_content,
                               configure_content, configure_mod_settings, damage_popups_enabled, HEADSET_PRESETS,
                               KF2VR_FULL_WORKSHOP_URL)
 from session import digest, config_hashes, role_config, set_ini, read_ini, log_text, unreal_command, check_port
@@ -284,6 +284,8 @@ def role_environment(environment, role):
     if role.get("role") == "driver" and role.get("native_adapter") and role.get("eye_tracked_vrs"):
         # Native: NVIDIA variable rate shading around the gaze (single-pass only).
         result["KF2VR_VRS"] = "gaze"
+        result["KF2VR_VRS_RINGS"] = vrs_rings(role.get("eye_tracked_vrs_degrees", VRS_DEFAULT_DEGREES),
+                                              role.get("eye_tracked_vrs_outside", "quarter"))
     if role.get("dlss", "off") != "off" and role.get("role") == "driver" and role.get("native_adapter"):
         # The adapter loads nvngx_dlss.dll from the release's native folder.
         result["KF2VR_DLSS"] = role["dlss"]
@@ -519,6 +521,8 @@ def configure_role(run, name, user, game, args):
             role["hide_bile_lens"] = getattr(args, "hide_bile_lens", True) is not False
             role["hide_blood_lens"] = getattr(args, "hide_blood_lens", True) is not False
             role["eye_tracked_vrs"] = getattr(args, "eye_tracked_vrs", False) is True
+            role["eye_tracked_vrs_degrees"] = getattr(args, "eye_tracked_vrs_degrees", None) or VRS_DEFAULT_DEGREES
+            role["eye_tracked_vrs_outside"] = getattr(args, "eye_tracked_vrs_outside", None) or "quarter"
             requested_percent = getattr(args, "eye_render_percent", None)
             role["eye_render_percent"] = import_preferences(configs, eye_percent=requested_percent,
                                                             root=getattr(args, "profile_root", None))
@@ -615,6 +619,11 @@ def parse_options(argv=None):
                         help="Sharpening after DLSS, 0 (off) to 100 (saved, initially 0)")
     parser.add_argument("--eye-tracked-vrs", action=argparse.BooleanOptionalAction, default=None,
                         help="VR, single-pass: eye-tracked variable rate shading on NVIDIA cards (saved, initially off)")
+    parser.add_argument("--eye-tracked-vrs-degrees", type=int, default=None,
+                        help=f"VRS: radius of the full-detail circle, {VRS_MIN_DEGREES}-{VRS_MAX_DEGREES} degrees "
+                             f"(saved, initially {VRS_DEFAULT_DEGREES})")
+    parser.add_argument("--eye-tracked-vrs-outside", choices=tuple(VRS_OUTSIDE_LABELS), default=None,
+                        help="VRS: detail outside the circle (saved, initially quarter)")
     parser.add_argument("--hbao", action=argparse.BooleanOptionalAction, default=None,
                         help="HBAO+ ambient occlusion (saved, initially on); VR")
     parser.add_argument("--reflections", action=argparse.BooleanOptionalAction, default=None,
@@ -716,6 +725,8 @@ def parse_options(argv=None):
         parser.error("--threaded-render requires --vr")
     if args.eye_tracked_vrs and not args.vr:
         parser.error("--eye-tracked-vrs requires --vr")
+    if args.eye_tracked_vrs_degrees is not None and not VRS_MIN_DEGREES <= args.eye_tracked_vrs_degrees <= VRS_MAX_DEGREES:
+        parser.error(f"--eye-tracked-vrs-degrees must be from {VRS_MIN_DEGREES} to {VRS_MAX_DEGREES}")
     if (args.eye_render_percent is not None and not args.vr
             and (args.desktop or args.replay_teammate or args.avatar_preview or not (args.host or args.solo))):
         parser.error("--eye-render-percent requires --vr")

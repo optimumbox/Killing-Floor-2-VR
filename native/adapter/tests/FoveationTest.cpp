@@ -21,7 +21,7 @@ int main() {
            r.outer==Rate::R2x4,"three-part rings parse");
     Expect(ParseRings(" 10 : 1x1 , 4x4 ",r) && r.count==1 && r.outer==Rate::R4x4,"spaces are allowed");
     Rings untouched=DefaultRings();
-    Expect(!ParseRings("26:1x1,14:2x2,2x4",untouched) && untouched.degrees[0]==14,"rings must increase; refusal leaves out alone");
+    Expect(!ParseRings("26:1x1,14:2x2,2x4",untouched) && untouched.degrees[0]==20,"rings must increase; refusal leaves out alone");
     Expect(!ParseRings("14:1x1,26:2x2",r),"an outer rate is required");
     Expect(!ParseRings("2x4",r),"at least one ring is required");
     Expect(!ParseRings("14:1x1,2x4,26:2x2",r),"nothing follows the outer rate");
@@ -77,6 +77,19 @@ int main() {
     Expect(Near(ShadingShare(flat,p,eyes,2,4,16),1),"all sharp is a share of 1");
     std::vector<std::uint8_t> coarse(8,1);
     Expect(Near(ShadingShare(flat,coarse,eyes,2,4,16),.25),"all 2x2 is a quarter");
+
+    // HUD rects: tiles they touch are sharp; the cap stops at a quarter.
+    std::vector<std::uint8_t> q(8,1);
+    const PixelRect hud[1]{{20,3,40,10}};
+    ForceFine(q,4,2,16,hud,1);
+    Expect(At(q,4,1,0)==0 && At(q,4,2,0)==0 && At(q,4,0,0)==1 && At(q,4,1,1)==1,"HUD rect tiles are sharp");
+    const PixelRect outside[1]{{-50,-50,-10,-10}};
+    ForceFine(q,4,2,16,outside,1);
+    Expect(At(q,4,0,0)==1,"a rect off the target changes nothing");
+    Rings capped; Expect(ParseRings("14:1x1,26:4x4,2x4",capped),"parse for cap");
+    CapAtQuarter(capped);
+    Expect(capped.rate[0]==Rate::R1x1 && capped.rate[1]==Rate::R2x2 && capped.outer==Rate::R2x2,"capped at 2x2");
+    Expect(DefaultRings().degrees[0]==20 && DefaultRings().outer==Rate::R2x2,"default rings");
 
     if (failures) { std::printf("%d failure(s)\n",failures); return 1; }
     std::printf("foveation: all passed\n");

@@ -59,13 +59,16 @@ bool GazeVrs::Configure(bool enabled, Centre centre, const fov::Rings& rings, st
     return true;
 }
 
-void GazeVrs::Publish(const fov::Eye (&eyes)[2], bool gazeValid, unsigned atlasWidth, unsigned atlasHeight) {
+void GazeVrs::Publish(const fov::Eye (&eyes)[2], bool gazeValid, unsigned atlasWidth, unsigned atlasHeight,
+                      const fov::PixelRect* fine, unsigned fineCount) {
     if (!enabled_) return;
     AcquireSRWLockExclusive(&lock_);
     published_.eyes[0]=eyes[0]; published_.eyes[1]=eyes[1];
     published_.gazeValid=gazeValid && centre_==Centre::Gaze;
     if (!published_.gazeValid) published_.eyes[0].gaze=published_.eyes[1].gaze={};
     published_.atlasWidth=atlasWidth; published_.atlasHeight=atlasHeight;
+    published_.fineCount=fine ? std::min(fineCount,kMaxFine) : 0;
+    for (unsigned i=0;i<published_.fineCount;++i) published_.fine[i]=fine[i];
     ++published_.serial;
     ReleaseSRWLockExclusive(&lock_);
 }
@@ -148,35 +151,64 @@ void GazeVrs::Off(ID3D11DeviceContext* context) {
     offs_.fetch_add(1);
 }
 
-// The scene's own depth (KF2: D24S8, single sample) at least the pair's size,
-// with every colour target the same size. A depth-only pass (shadows,
-// prepass) has no colour target and is never coarser.
-bool GazeVrs::SceneBind(UINT count, ID3D11RenderTargetView* const* targets, ID3D11DepthStencilView* depth,
-                        unsigned& width, unsigned& height) {
-    if (!depth || !count || !targets) return false;
+namespace {
+// Picture formats only. Two-channel targets (velocity, which DLSS reads) and
+// single-channel ones (HBAO+'s linear depth, masks) keep every pixel.
+bool ColourFormat(DXGI_FORMAT f) {
+    switch (f) {
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS: case DXGI_FORMAT_R16G16B16A16_FLOAT: case DXGI_FORMAT_R16G16B16A16_UNORM:
+    case DXGI_FORMAT_R11G11B10_FLOAT:
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS: case DXGI_FORMAT_R10G10B10A2_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS: case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS: case DXGI_FORMAT_B8G8R8A8_UNORM: case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+    case DXGI_FORMAT_B8G8R8X8_TYPELESS: case DXGI_FORMAT_B8G8R8X8_UNORM: case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+        return true;
+    default: return false;
+    }
+}
+}
+
+// Colour targets all the same size, single sample, in a picture format, with
+// the scene's own depth (KF2: D24S8, single sample, the same size) or no
+// depth: the scene passes and the full-size passes after them. Targets
+// smaller than the pair (downsampled bloom, HBAO+'s quarter-size arrays) are
+// refused in Targets. A depth-only pass (shadows, prepass) has no colour
+// target and nothing for VRS to save.
+bool GazeVrs::Classify(UINT count, ID3D11RenderTargetView* const* targets, ID3D11DepthStencilView* depth,
+                       unsigned& width, unsigned& height) {
+    if (!count || !targets) return false;
+    ID3D11Resource* const backBuffer=backBuffer_.load(std::memory_order_acquire);
+    if (backBuffer!=seenBackBuffer_) { for (Seen& s:seen_) s=Seen{}; seenBackBuffer_=backBuffer; }
     ID3D11RenderTargetView* list[8]{};
     for (UINT i=0;i<count && i<8;++i) list[i]=targets[i];
     for (const Seen& s:seen_)
-        if (s.depth==depth && std::memcmp(s.targets,list,sizeof(list))==0) { width=s.w; height=s.h; return s.scene; }
+        if ((s.depth || s.targets[0] || s.targets[1]) && s.depth==depth && std::memcmp(s.targets,list,sizeof(list))==0) {
+            width=s.w; height=s.h; return s.scene;
+        }
     Seen s; s.depth=depth; std::memcpy(s.targets,list,sizeof(list));
-    ComPtr<ID3D11Resource> resource; depth->GetResource(&resource);
-    ComPtr<ID3D11Texture2D> texture;
-    D3D11_TEXTURE2D_DESC d{};
-    if (resource && SUCCEEDED(resource.As(&texture))) texture->GetDesc(&d);
-    s.w=d.Width; s.h=d.Height;
-    s.scene=texture && d.SampleDesc.Count==1 &&
-        (d.Format==DXGI_FORMAT_R24G8_TYPELESS || d.Format==DXGI_FORMAT_D24_UNORM_S8_UINT);
+    s.scene=true;
     unsigned colour=0;
     for (ID3D11RenderTargetView* view:list) {
         if (!view || !s.scene) continue;
-        ++colour;
         ComPtr<ID3D11Resource> r; view->GetResource(&r);
         ComPtr<ID3D11Texture2D> t; D3D11_TEXTURE2D_DESC c{};
-        if (!r || FAILED(r.As(&t))) { s.scene=false; continue; }
+        if (!r || r.Get()==backBuffer || FAILED(r.As(&t))) { s.scene=false; continue; }
         t->GetDesc(&c);
-        if (c.Width!=d.Width || c.Height!=d.Height || c.SampleDesc.Count!=1) s.scene=false;
+        D3D11_RENDER_TARGET_VIEW_DESC v{}; view->GetDesc(&v);
+        if (c.SampleDesc.Count!=1 || !ColourFormat(c.Format) || (v.Format!=DXGI_FORMAT_UNKNOWN && !ColourFormat(v.Format)) ||
+            (colour && (c.Width!=s.w || c.Height!=s.h))) { s.scene=false; continue; }
+        s.w=c.Width; s.h=c.Height;
+        ++colour;
     }
     if (!colour) s.scene=false;
+    if (s.scene && depth) {
+        ComPtr<ID3D11Resource> resource; depth->GetResource(&resource);
+        ComPtr<ID3D11Texture2D> texture;
+        D3D11_TEXTURE2D_DESC d{};
+        if (resource && SUCCEEDED(resource.As(&texture))) texture->GetDesc(&d);
+        s.scene=texture && d.SampleDesc.Count==1 && d.Width==s.w && d.Height==s.h &&
+            (d.Format==DXGI_FORMAT_R24G8_TYPELESS || d.Format==DXGI_FORMAT_D24_UNORM_S8_UINT);
+    }
     // A released view's address can return for another view; the cache is
     // small and turns over, as the eye mask's and BO3's.
     seen_[seenNext_++%32]=s;
@@ -188,6 +220,13 @@ void GazeVrs::Rebuild(ID3D11DeviceContext* context, const Snapshot& snapshot, un
     fov::Eye eyes[2]{snapshot.eyes[0],snapshot.eyes[1]};
     for (auto& eye:eyes) eye.gaze=fov::ClampToField(eye.gaze,eye.field);
     fov::BuildPattern(rings_,eyes,2,tilesW,tilesH,kTile,pattern_);
+    fov::ForceFine(pattern_,tilesW,tilesH,kTile,snapshot.fine,snapshot.fineCount);
+    builtFineCount_=snapshot.fineCount;
+    for (unsigned i=0;i<snapshot.fineCount;++i) {
+        const auto& r=snapshot.fine[i];
+        builtFine_[i][0]=static_cast<int>(r.x0)/static_cast<int>(kTile); builtFine_[i][1]=static_cast<int>(r.y0)/static_cast<int>(kTile);
+        builtFine_[i][2]=static_cast<int>(r.x1)/static_cast<int>(kTile); builtFine_[i][3]=static_cast<int>(r.y1)/static_cast<int>(kTile);
+    }
     context->UpdateSubresource(texture_,0,nullptr,pattern_.data(),tilesW,tilesW*tilesH);
     share_=fov::ShadingShare(rings_,pattern_,eyes,2,tilesW,kTile);
     builtGaze_[0]=eyes[0].gaze; builtGaze_[1]=eyes[1].gaze;
@@ -201,7 +240,7 @@ void GazeVrs::Targets(ID3D11DeviceContext* context, UINT count, ID3D11RenderTarg
                       ID3D11DepthStencilView* depth) {
     if (!enabled_ || failed_) return;
     unsigned width=0, height=0;
-    if (!SceneBind(count,targets,depth,width,height)) { Off(context); return; }
+    if (!Classify(count,targets,depth,width,height)) { Off(context); return; }
     Snapshot snapshot;
     AcquireSRWLockShared(&lock_); snapshot=published_; ReleaseSRWLockShared(&lock_);
     // No pair yet, or the scene target smaller than the pair (a capture):
@@ -217,6 +256,14 @@ void GazeVrs::Targets(ID3D11DeviceContext* context, UINT count, ID3D11RenderTarg
         for (int e=0;e<2 && !moved;++e) {
             const auto g=fov::ClampToField(snapshot.eyes[e].gaze,snapshot.eyes[e].field);
             moved=fov::CosBetween(g,builtGaze_[e])<kMoveCos;
+        }
+        // A HUD panel that moved by a tile, appeared or went.
+        if (!moved && snapshot.fineCount!=builtFineCount_) moved=true;
+        for (unsigned i=0;i<snapshot.fineCount && !moved;++i) {
+            const auto& r=snapshot.fine[i];
+            const int t=static_cast<int>(kTile);
+            moved=static_cast<int>(r.x0)/t!=builtFine_[i][0] || static_cast<int>(r.y0)/t!=builtFine_[i][1] ||
+                  static_cast<int>(r.x1)/t!=builtFine_[i][2] || static_cast<int>(r.y1)/t!=builtFine_[i][3];
         }
         if (moved) dirty_=true;
         (snapshot.gazeValid ? gazeFrames_ : fixedFrames_).fetch_add(1);

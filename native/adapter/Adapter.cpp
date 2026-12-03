@@ -2533,8 +2533,38 @@ void PublishGazeVrs() {
             gaze=adapter::foveation::DirectionToTangents(d.x,d.y,d.z,eyes[e].gaze);
         }
     }
+    // The spatial HUD's panels are drawn in the scene: each eye's view of
+    // each panel (its bounds, a tenth wider) keeps every pixel.
+    adapter::foveation::PixelRect fine[adapter::GazeVrs::kMaxFine];
+    unsigned fineCount=0;
+    if (f.eyeLeft.poseValid && f.eyeRight.poseValid && !demo->menuVisible) {
+        struct EyePose { kf2vr::Vec3 pos; kf2vr::Quat rot; } const eyePose[2]{{f.eyeLeft.pose.pos,f.eyeLeft.pose.rot},{f.eyeRight.pose.pos,f.eyeRight.pose.rot}};
+        for (const auto& panel:demo->hud.Panels()) {
+            if (!panel.valid || !(panel.width>0) || !(panel.height>0)) continue;
+            const float hw=panel.width*.55f, hh=panel.height*.55f;
+            const kf2vr::Vec3 corners[4]{{-hw,-hh,0},{hw,-hh,0},{-hw,hh,0},{hw,hh,0}};
+            for (int e=0;e<2 && fineCount<adapter::GazeVrs::kMaxFine;++e) {
+                float minX=1e9f,minY=1e9f,maxX=-1e9f,maxY=-1e9f;
+                bool ahead=true;
+                for (const auto& c:corners) {
+                    const kf2vr::Vec3 world=panel.center+panel.rotation.Rotate(c);
+                    const kf2vr::Vec3 d=eyePose[e].rot.Conjugate().Rotate(world-eyePose[e].pos);
+                    adapter::foveation::EyeGaze t{};
+                    if (!adapter::foveation::DirectionToTangents(d.x,d.y,d.z,t)) { ahead=false; break; }
+                    float px=0,py=0;
+                    adapter::foveation::TangentsToPixel(t,eyes[e].rect,eyes[e].field,px,py);
+                    minX=std::min(minX,px); maxX=std::max(maxX,px); minY=std::min(minY,py); maxY=std::max(maxY,py);
+                }
+                if (!ahead) continue;
+                const auto& r=eyes[e].rect;
+                const float x0=std::max(minX,static_cast<float>(r.x)), x1=std::min(maxX,static_cast<float>(r.x+r.width));
+                const float y0=std::max(minY,static_cast<float>(r.y)), y1=std::min(maxY,static_cast<float>(r.y+r.height));
+                if (x1>x0 && y1>y0) fine[fineCount++]={x0,y0,x1,y1};
+            }
+        }
+    }
     const unsigned atlasWidth=atlas.right.x+atlas.right.width, atlasHeight=atlas.left.y+atlas.left.height;
-    gazeVrs.Publish(eyes,gaze,atlasWidth,atlasHeight);
+    gazeVrs.Publish(eyes,gaze,atlasWidth,atlasHeight,fine,fineCount);
     if (++gazeVrsPairs==90 || gazeVrsPairs%2700==0) Log("%s",gazeVrs.Summary().c_str());
 }
 // Single-pass stereo: both eyes from one submission, side by side.
@@ -3113,6 +3143,11 @@ void PresentDemo(IDXGISwapChain* swapchain) {
 }
 HRESULT STDMETHODCALLTYPE HookPresent(IDXGISwapChain* swapchain,UINT interval,UINT flags) {
     FollowRenderThread();
+    if (gazeVrs.Enabled() && swapchain) {
+        // Canvas and the stock HUD draw on the back buffer: always every pixel.
+        ComPtr<ID3D11Resource> backBuffer;
+        if (SUCCEEDED(swapchain->GetBuffer(0,IID_PPV_ARGS(&backBuffer)))) gazeVrs.SetBackBuffer(backBuffer.Get());
+    }
     if (demo && stereoRequested) {
         const auto owner=demo->ownerThread.load(std::memory_order_acquire);
         if (owner && GetCurrentThreadId()!=owner) {
@@ -4260,13 +4295,20 @@ bool InstallHooks(HINSTANCE module) {
                     parsed=adapter::foveation::DefaultRings();
                 }
             }
+            // DLSS below DLAA renders fewer pixels than it shows: never
+            // coarser than a quarter there.
+            wchar_t dlssMode[32]{};
+            const DWORD dlssLength=GetEnvironmentVariableW(L"KF2VR_DLSS",dlssMode,32);
+            const bool upscaling=dlssLength && dlssLength<32 && _wcsicmp(dlssMode,L"off")!=0 && _wcsicmp(dlssMode,L"dlaa")!=0;
+            if (upscaling) adapter::foveation::CapAtQuarter(parsed);
             std::string why;
             if (requested && !singlePass) Log("GazeVrs requested without single-pass stereo; off");
             else if (requested && gazeVrs.Configure(true,fixed ? adapter::GazeVrs::Centre::Fixed : adapter::GazeVrs::Centre::Gaze,parsed,why)) {
                 std::string text;
                 for (int i=0;i<parsed.count;++i) text+=std::to_string(static_cast<int>(parsed.degrees[i]))+":"+adapter::foveation::Name(parsed.rate[i])+",";
                 text+=adapter::foveation::Name(parsed.outer);
-                Log("GazeVrs on centre=%s rings=%s",fixed ? "fixed" : "gaze",text.c_str());
+                Log("GazeVrs on centre=%s rings=%s upscalerCap=%d passes=colour+scene hudSharp=1",
+                    fixed ? "fixed" : "gaze",text.c_str(),upscaling ? 1 : 0);
             }
         }
         singlePassSplit=singlePass && wcsstr(GetCommandLineW(),L"-kf2vr-sp-split")!=nullptr;

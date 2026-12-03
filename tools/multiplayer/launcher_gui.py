@@ -464,6 +464,7 @@ class Launcher(tk.Tk):
         fields[label] = (box, labels)
 
     def dlss_controls(self, grid, fields):
+        from workshop_loadout import VRS_MIN_DEGREES, VRS_MAX_DEGREES, VRS_DEFAULT_DEGREES, VRS_OUTSIDE_LABELS
         # DLSS mode and sharpening, shared by Play solo, Host and Join.
         self.combo(grid, fields, "DLSS", {"off": "Off", "dlaa": "DLAA (full resolution)", "quality": "Quality",
                                           "balanced": "Balanced", "performance": "Performance",
@@ -499,12 +500,31 @@ class Launcher(tk.Tk):
         ttk.Checkbutton(grid, text="Eye-tracked VRS (experimental): full detail where you look; single-pass, NVIDIA",
                         variable=self.eye_tracked_vrs).grid(row=row, column=1, sticky="w", pady=self.px(3))
         fields["Eye-tracked VRS"] = (None, {})
+        row = len(fields)
+        self.label(grid, "VRS SHARP CIRCLE", "label", DIM).grid(row=row, column=0, sticky="w", pady=self.px(3))
+        circle = tk.Frame(grid, bg=INK)
+        circle.grid(row=row, column=1, sticky="w", pady=self.px(3))
+        self.vrs_degrees = tk.IntVar(value=int(getattr(self.saved, "eye_tracked_vrs_degrees", None) or VRS_DEFAULT_DEGREES))
+        circle_shown = self.label(circle, "", "body")
+        def show_circle(value=None):
+            amount = int(round(float(value if value is not None else self.vrs_degrees.get())))
+            self.vrs_degrees.set(amount)
+            circle_shown.config(text=f"{amount}° from where you look")
+        ttk.Scale(circle, from_=VRS_MIN_DEGREES, to=VRS_MAX_DEGREES, orient="horizontal", length=self.px(240),
+                  variable=self.vrs_degrees, command=show_circle).pack(side="left")
+        circle_shown.pack(side="left", padx=(self.px(10), 0))
+        show_circle()
+        fields["VRS sharp circle"] = (None, {})
+        self.combo(grid, fields, "VRS outside the circle", VRS_OUTSIDE_LABELS,
+                   getattr(self.saved, "eye_tracked_vrs_outside", None) or "quarter")
 
     def dlss_arguments(self, fields):
         return ["--dlss", self.pick(fields, "DLSS"), "--dlss-sharpness", str(int(self.dlss_sharpness.get())),
                 "--hide-bile-lens" if self.hide_bile_lens.get() else "--no-hide-bile-lens",
                 "--hide-blood-lens" if self.hide_blood_lens.get() else "--no-hide-blood-lens",
-                "--eye-tracked-vrs" if self.eye_tracked_vrs.get() else "--no-eye-tracked-vrs"]
+                "--eye-tracked-vrs" if self.eye_tracked_vrs.get() else "--no-eye-tracked-vrs",
+                "--eye-tracked-vrs-degrees", str(int(self.vrs_degrees.get())),
+                "--eye-tracked-vrs-outside", self.pick(fields, "VRS outside the circle")]
 
     @staticmethod
     def pick(fields, label):

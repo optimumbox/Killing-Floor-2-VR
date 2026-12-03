@@ -1,12 +1,16 @@
 #pragma once
 // Eye-tracked variable rate shading through NVIDIA's D3D11 VRS (NVAPI).
 //
-// The game thread publishes each single-pass pair's eye rects, fields and
-// gaze (Publish). On the render thread, every OMSetRenderTargets of the
-// game's immediate context is classed: the scene's own depth bound with
-// colour targets of the same size (base pass, lighting, translucency) gets
-// the gaze pattern; any other bind (shadow maps, post-processing, the HUD,
-// the mod's own blits) takes it off. Fail soft: no nvapi64.dll, no VRS on the
+// The game thread publishes each single-pass pair's eye rects, fields, gaze
+// and the HUD panels' rects (Publish). On the render thread, every
+// OMSetRenderTargets of the game's immediate context is classed: colour
+// targets of at least the pair's size in a colour format, with the scene's
+// depth or none (base pass, lighting, translucency, HBAO+'s full-size passes,
+// reflections, full-size post-processing) get the gaze pattern; anything
+// else (shadow maps, downsampled passes, velocity, linear depth, the
+// swapchain's back buffer where Canvas draws, the mod's own blits on its
+// private context) takes it off. DLSS/DLAA is a compute pass: VRS has no
+// effect on it. Fail soft: no nvapi64.dll, no VRS on the
 // card, or a refused call logs the reason once and every pixel is shaded as
 // before.
 #include <d3d11.h>
@@ -26,7 +30,12 @@ public:
     bool Enabled() const noexcept { return enabled_; }
 
     // Game thread: the pair just submitted. gazeValid false: straight ahead.
-    void Publish(const foveation::Eye (&eyes)[2], bool gazeValid, unsigned atlasWidth, unsigned atlasHeight);
+    static constexpr unsigned kMaxFine=10;
+    void Publish(const foveation::Eye (&eyes)[2], bool gazeValid, unsigned atlasWidth, unsigned atlasHeight,
+                 const foveation::PixelRect* fine=nullptr, unsigned fineCount=0);
+    // Any thread: the swapchain's back buffer (Canvas and the stock HUD draw
+    // there), always shaded fully.
+    void SetBackBuffer(ID3D11Resource* buffer) noexcept { backBuffer_.store(buffer,std::memory_order_release); }
 
     // Render thread, the game's immediate context: after its own
     // OMSetRenderTargets has been forwarded.
@@ -42,13 +51,15 @@ private:
         foveation::Eye eyes[2]{};
         bool gazeValid=false;
         unsigned atlasWidth=0, atlasHeight=0;
+        foveation::PixelRect fine[kMaxFine]{};
+        unsigned fineCount=0;
         std::uint64_t serial=0;
     };
     bool Start(ID3D11DeviceContext* context);
     bool Fail(const std::string& why);
     bool MakeTexture(unsigned tilesW, unsigned tilesH);
     bool ApplyRates(ID3D11DeviceContext* context, bool on);
-    bool SceneBind(UINT count, ID3D11RenderTargetView* const* targets, ID3D11DepthStencilView* depth,
+    bool Classify(UINT count, ID3D11RenderTargetView* const* targets, ID3D11DepthStencilView* depth,
                    unsigned& width, unsigned& height);
     void Rebuild(ID3D11DeviceContext* context, const Snapshot& snapshot, unsigned tilesW, unsigned tilesH);
 
@@ -73,6 +84,9 @@ private:
     foveation::EyeGaze builtGaze_[2]{};
     bool builtValid_=false, dirty_=true;
     unsigned builtAtlas_[2]{};
+    int builtFine_[kMaxFine][4]{}; unsigned builtFineCount_=0;
+    std::atomic<ID3D11Resource*> backBuffer_{nullptr};
+    ID3D11Resource* seenBackBuffer_=nullptr;
     std::vector<std::uint8_t> pattern_;
     struct Seen { ID3D11DepthStencilView* depth=nullptr; ID3D11RenderTargetView* targets[8]{}; bool scene=false; unsigned w=0, h=0; };
     Seen seen_[32]{};

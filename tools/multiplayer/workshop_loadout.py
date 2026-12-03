@@ -101,6 +101,29 @@ KF2VR_WORKSHOP_ID = "3817663661"
 KF2VR_FULL_WORKSHOP_ID = KF2VR_WORKSHOP_ID
 KF2VR_FULL_WORKSHOP_URL = "https://steamcommunity.com/sharedfiles/filedetails/?id=" + KF2VR_FULL_WORKSHOP_ID
 DLSS_MODES = ("off", "dlaa", "quality", "balanced", "performance", "ultraperformance")
+# Eye-tracked VRS: the full-detail circle's radius (degrees from the gaze) and
+# the detail outside it. Each step outside adds a 15-degree band one step finer.
+VRS_MIN_DEGREES, VRS_MAX_DEGREES, VRS_DEFAULT_DEGREES = 10, 45, 20
+VRS_OUTSIDE_LABELS = {"half": "Half detail", "quarter": "Quarter detail", "eighth": "Eighth detail (strongest)"}
+
+
+def vrs_rings(degrees, outside):
+    """KF2VR_VRS_RINGS for the native adapter, e.g. 20:1x1,35:2x1,2x2."""
+    r = max(VRS_MIN_DEGREES, min(VRS_MAX_DEGREES, int(degrees)))
+    if outside == "half":
+        return f"{r}:1x1,2x1"
+    if outside == "eighth":
+        return f"{r}:1x1,{r + 15}:2x2,2x4"
+    return f"{r}:1x1,{r + 15}:2x1,2x2"
+
+
+def _vrs_values(args):
+    degrees = getattr(args, "eye_tracked_vrs_degrees", None)
+    outside = getattr(args, "eye_tracked_vrs_outside", None)
+    return {"eye_tracked_vrs": getattr(args, "eye_tracked_vrs", False) is True,
+            "eye_tracked_vrs_degrees": max(VRS_MIN_DEGREES, min(VRS_MAX_DEGREES, int(degrees)))
+            if isinstance(degrees, int) else VRS_DEFAULT_DEGREES,
+            "eye_tracked_vrs_outside": outside if outside in VRS_OUTSIDE_LABELS else "quarter"}
 
 
 def _read_preferences(path, *, strict=False):
@@ -183,6 +206,13 @@ def load_preferences(args):
         args.dlss = mode if mode in DLSS_MODES else "off"
     if getattr(args, "eye_tracked_vrs", None) is None:
         args.eye_tracked_vrs = saved.get("eye_tracked_vrs", False) is True
+    if getattr(args, "eye_tracked_vrs_degrees", None) is None:
+        value = saved.get("eye_tracked_vrs_degrees", VRS_DEFAULT_DEGREES)
+        args.eye_tracked_vrs_degrees = (value if type(value) is int and VRS_MIN_DEGREES <= value <= VRS_MAX_DEGREES
+                                        else VRS_DEFAULT_DEGREES)
+    if getattr(args, "eye_tracked_vrs_outside", None) is None:
+        value = saved.get("eye_tracked_vrs_outside", "quarter")
+        args.eye_tracked_vrs_outside = value if value in VRS_OUTSIDE_LABELS else "quarter"
     if getattr(args, "hide_bile_lens", None) is None:
         args.hide_bile_lens = saved.get("hide_bile_lens", True) is not False
     if getattr(args, "hide_blood_lens", None) is None:
@@ -218,7 +248,8 @@ def save_dlss_preferences(args):
     saved.update({"dlss": getattr(args, "dlss", None) or "off",
                   "dlss_sharpness": int(getattr(args, "dlss_sharpness", None) or 0),
                   "hide_bile_lens": getattr(args, "hide_bile_lens", True) is not False,
-                  "hide_blood_lens": getattr(args, "hide_blood_lens", True) is not False})
+                  "hide_blood_lens": getattr(args, "hide_blood_lens", True) is not False,
+                  **_vrs_values(args)})
     temporary = path.with_suffix(".json.tmp")
     temporary.write_text(json.dumps(saved, indent=2), encoding="utf-8")
     temporary.replace(path)
@@ -249,7 +280,7 @@ def save_preferences(args):
         "dlss_sharpness": int(getattr(args, "dlss_sharpness", None) or 0),
         "hide_bile_lens": getattr(args, "hide_bile_lens", True) is not False,
         "hide_blood_lens": getattr(args, "hide_blood_lens", True) is not False,
-        "eye_tracked_vrs": getattr(args, "eye_tracked_vrs", False) is True,
+        **_vrs_values(args),
         "breacher": bool(getattr(args, "breacher", False))})
     # Solo applies no hosted loadout. Remember its common choices without
     # erasing the mods and host settings the next hosted session will use.
