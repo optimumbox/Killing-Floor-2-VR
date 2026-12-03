@@ -106,6 +106,11 @@ struct OpenXrD3D11Backend::Impl {
     XrAction primary = XR_NULL_HANDLE, secondary = XR_NULL_HANDLE, stickClick = XR_NULL_HANDLE, menu = XR_NULL_HANDLE;
     XrAction menuHold = XR_NULL_HANDLE;
     XrAction vibration = XR_NULL_HANDLE;
+    // Eye gaze (XR_EXT_eye_gaze_interaction): a pose action without hand
+    // subaction paths, in the same set. Null when the runtime or the headset
+    // has none, or its profile binding was refused.
+    XrAction gazePose = XR_NULL_HANDLE;
+    XrSpace gazeSpace = XR_NULL_HANDLE;
     struct HapticPulse { float amplitude=0, duration=0; ULONGLONG queued=0; };
     SRWLOCK hapticLock = SRWLOCK_INIT;
     std::array<HapticPulse, 2> hapticPending{};
@@ -239,8 +244,57 @@ struct OpenXrD3D11Backend::Impl {
         return action;
     }
 
+    // Optional: any refusal leaves the gaze off and the controllers as before.
+    // The system property is informational only: SteamVR has answered false
+    // while its eye tracker add-on was still loading, so the action's own
+    // isActive state decides each frame.
+    void CreateGazeAction() {
+        if (!info.eyeGazeExtension) return;
+        XrActionCreateInfo create{XR_TYPE_ACTION_CREATE_INFO};
+        std::snprintf(create.actionName, sizeof(create.actionName), "eye_gaze");
+        std::snprintf(create.localizedActionName, sizeof(create.localizedActionName), "Eye gaze");
+        create.actionType = XR_ACTION_TYPE_POSE_INPUT;
+        if (XR_FAILED(xrCreateAction(actionSet, &create, &gazePose))) { gazePose = XR_NULL_HANDLE; return; }
+        const XrActionSuggestedBinding binding{gazePose, Path("/user/eyes_ext/input/gaze_ext/pose")};
+        XrInteractionProfileSuggestedBinding suggest{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
+        suggest.interactionProfile = Path("/interaction_profiles/ext/eye_gaze_interaction");
+        suggest.countSuggestedBindings = 1;
+        suggest.suggestedBindings = &binding;
+        XrActionSpaceCreateInfo space{XR_TYPE_ACTION_SPACE_CREATE_INFO};
+        space.action = gazePose;
+        space.poseInActionSpace = kIdentityPose;
+        if (XR_FAILED(xrSuggestInteractionProfileBindings(instance, &suggest)) ||
+            XR_FAILED(xrCreateActionSpace(session, &space, &gazeSpace))) {
+            xrDestroyAction(gazePose);
+            gazePose = XR_NULL_HANDLE; gazeSpace = XR_NULL_HANDLE;
+        }
+    }
+
+    // The gaze in the head's frame. The runtime may report a pose without
+    // tracking (a lost pupil, a blink): only a tracked orientation counts.
+    void LocateGaze() {
+        frame.gazeValid = false;
+        frame.gazeInHead = {0.f, 0.f, -1.f};
+        if (gazeSpace == XR_NULL_HANDLE) return;
+        XrActionStateGetInfo get{XR_TYPE_ACTION_STATE_GET_INFO};
+        get.action = gazePose;
+        XrActionStatePose state{XR_TYPE_ACTION_STATE_POSE};
+        if (XR_FAILED(xrGetActionStatePose(session, &get, &state)) || !state.isActive) return;
+        XrEyeGazeSampleTimeEXT sample{XR_TYPE_EYE_GAZE_SAMPLE_TIME_EXT};
+        XrSpaceLocation location{XR_TYPE_SPACE_LOCATION};
+        location.next = &sample;
+        if (XR_FAILED(xrLocateSpace(gazeSpace, viewSpace, displayTime, &location))) return;
+        constexpr XrSpaceLocationFlags needed = XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT;
+        if ((location.locationFlags & needed) != needed || !FinitePose(location.pose)) return;
+        const auto& q = location.pose.orientation;
+        const Vec3 forward = Quat{q.x, q.y, q.z, q.w}.Rotate(Vec3{0.f, 0.f, -1.f});
+        if (!(forward.z < -0.05f)) return; // Behind or beside the head: not a gaze.
+        frame.gazeInHead = forward;
+        frame.gazeValid = true;
+    }
+
     void CreateActions() {
-        handPaths = {Path("/user/hand/left"), Path("/user/hand/right")};
+        handPaths ={Path("/user/hand/left"), Path("/user/hand/right")};
         XrActionSetCreateInfo create{XR_TYPE_ACTION_SET_CREATE_INFO};
         std::snprintf(create.actionSetName, sizeof(create.actionSetName), "kf2vr");
         std::snprintf(create.localizedActionSetName, sizeof(create.localizedActionSetName), "KF2 VR");
@@ -306,6 +360,7 @@ struct OpenXrD3D11Backend::Impl {
             ++accepted;
         }
         if (accepted == 0) throw std::runtime_error("Runtime accepted none of the controller interaction profiles");
+        CreateGazeAction();
 
         for (std::size_t hand = 0; hand < 2; ++hand) {
             XrActionSpaceCreateInfo space{XR_TYPE_ACTION_SPACE_CREATE_INFO};
@@ -467,7 +522,10 @@ struct OpenXrD3D11Backend::Impl {
             return std::strcmp(extension.extensionName, XR_KHR_D3D11_ENABLE_EXTENSION_NAME) == 0;
         });
         if (!d3d11Supported) throw std::runtime_error("OpenXR runtime does not support XR_KHR_D3D11_enable");
-        const char* extension = XR_KHR_D3D11_ENABLE_EXTENSION_NAME;
+        info.eyeGazeExtension = std::any_of(extensions.begin(), extensions.end(), [](const auto& extension) {
+            return std::strcmp(extension.extensionName, XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME) == 0;
+        });
+        const char* enabled[] = {XR_KHR_D3D11_ENABLE_EXTENSION_NAME, XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME};
         XrInstanceCreateInfo create{XR_TYPE_INSTANCE_CREATE_INFO};
         std::snprintf(create.applicationInfo.applicationName, sizeof(create.applicationInfo.applicationName), "%s",
             options.applicationName ? options.applicationName : "KF2VR standalone");
@@ -475,8 +533,8 @@ struct OpenXrD3D11Backend::Impl {
         std::snprintf(create.applicationInfo.engineName, sizeof(create.applicationInfo.engineName), "KF2VR");
         create.applicationInfo.engineVersion = 1;
         create.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 0);
-        create.enabledExtensionCount = 1;
-        create.enabledExtensionNames = &extension;
+        create.enabledExtensionCount = info.eyeGazeExtension ? 2u : 1u;
+        create.enabledExtensionNames = enabled;
         Check(xrCreateInstance(&create, &instance), "xrCreateInstance");
         XrInstanceProperties properties{XR_TYPE_INSTANCE_PROPERTIES};
         Check(xrGetInstanceProperties(instance, &properties), "xrGetInstanceProperties");
@@ -487,7 +545,10 @@ struct OpenXrD3D11Backend::Impl {
         systemInfo.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
         Check(xrGetSystem(instance, &systemInfo, &system), "xrGetSystem(HMD)");
         XrSystemProperties systemProperties{XR_TYPE_SYSTEM_PROPERTIES};
+        XrSystemEyeGazeInteractionPropertiesEXT gazeProperties{XR_TYPE_SYSTEM_EYE_GAZE_INTERACTION_PROPERTIES_EXT};
+        if (info.eyeGazeExtension) systemProperties.next = &gazeProperties;
         Check(xrGetSystemProperties(instance, system, &systemProperties), "xrGetSystemProperties");
+        info.eyeGazeSupported = info.eyeGazeExtension && gazeProperties.supportsEyeGazeInteraction == XR_TRUE;
         info.system = systemProperties.systemName;
         Check(xrEnumerateEnvironmentBlendModes(instance, system, kStereo, 0, &count, nullptr), "xrEnumerateEnvironmentBlendModes(count)");
         std::vector<XrEnvironmentBlendMode> modes(count);
@@ -657,6 +718,7 @@ struct OpenXrD3D11Backend::Impl {
         frame.actionsSynced = true;
         LocateHand(0, frame.handLeft);
         LocateHand(1, frame.handRight);
+        LocateGaze();
     }
 
     bool EndFrame(bool staticQuad = false) {
@@ -722,6 +784,8 @@ struct OpenXrD3D11Backend::Impl {
             if (space != XR_NULL_HANDLE) xrDestroySpace(space);
             space = XR_NULL_HANDLE;
         }
+        if (gazeSpace != XR_NULL_HANDLE) xrDestroySpace(gazeSpace);
+        gazeSpace = XR_NULL_HANDLE;
         if (viewSpace != XR_NULL_HANDLE) xrDestroySpace(viewSpace);
         if (trackingSpace != XR_NULL_HANDLE) xrDestroySpace(trackingSpace);
         viewSpace = trackingSpace = XR_NULL_HANDLE;
@@ -731,7 +795,7 @@ struct OpenXrD3D11Backend::Impl {
         session = XR_NULL_HANDLE;
         if (actionSet != XR_NULL_HANDLE) xrDestroyActionSet(actionSet);
         actionSet = XR_NULL_HANDLE;
-        gripPose = aimPose = trigger = squeeze = stick = primary = secondary = stickClick = menu = menuHold = vibration = XR_NULL_HANDLE;
+        gripPose = aimPose = trigger = squeeze = stick = primary = secondary = stickClick = menu = menuHold = vibration = gazePose = XR_NULL_HANDLE;
         if (instance != XR_NULL_HANDLE) xrDestroyInstance(instance);
         instance = XR_NULL_HANDLE;
         system = XR_NULL_SYSTEM_ID;

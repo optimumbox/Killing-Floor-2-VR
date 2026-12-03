@@ -494,11 +494,17 @@ class Launcher(tk.Tk):
         ttk.Checkbutton(grid, text="Hide hit blood screen splatter (keeps the red damage tint)",
                         variable=self.hide_blood_lens).grid(row=row, column=1, sticky="w", pady=self.px(3))
         fields["Blood lens"] = (None, {})
+        row = len(fields)
+        self.eye_tracked_vrs = tk.BooleanVar(value=getattr(self.saved, "eye_tracked_vrs", False) is True)
+        ttk.Checkbutton(grid, text="Eye-tracked VRS (experimental): full detail where you look; single-pass, NVIDIA",
+                        variable=self.eye_tracked_vrs).grid(row=row, column=1, sticky="w", pady=self.px(3))
+        fields["Eye-tracked VRS"] = (None, {})
 
     def dlss_arguments(self, fields):
         return ["--dlss", self.pick(fields, "DLSS"), "--dlss-sharpness", str(int(self.dlss_sharpness.get())),
                 "--hide-bile-lens" if self.hide_bile_lens.get() else "--no-hide-bile-lens",
-                "--hide-blood-lens" if self.hide_blood_lens.get() else "--no-hide-blood-lens"]
+                "--hide-blood-lens" if self.hide_blood_lens.get() else "--no-hide-blood-lens",
+                "--eye-tracked-vrs" if self.eye_tracked_vrs.get() else "--no-eye-tracked-vrs"]
 
     @staticmethod
     def pick(fields, label):

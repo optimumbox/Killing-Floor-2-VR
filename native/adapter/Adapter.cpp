@@ -65,6 +65,7 @@
 #include "VmEntryIdentity.h"
 #include "VmSampleTiming.h"
 #include "RPGBackBlast.h"
+#include "GazeVrs.h"
 #include "ProjectileToss.h"
 #include "MenuPointerInput.h"
 #include "MenuNativeLayout.h"
@@ -155,6 +156,11 @@ ID3D11DeviceContext* gameContext=nullptr;
 std::wstring eyeCaptureDirectory;
 unsigned eyeCaptures=0;
 ULONGLONG nextEyeCapture=0;
+// KF2VR_VRS=gaze|fixed (single-pass only): NVIDIA variable rate shading in
+// rings around the eye's gaze (or straight ahead); KF2VR_VRS_RINGS overrides
+// the rings ("14:1x1,26:2x2,2x4").
+adapter::GazeVrs gazeVrs;
+std::uint64_t gazeVrsPairs=0;
 void SplitBeforeEye(unsigned eye);
 void SplitAfterEye(unsigned eye);
 // KF2VR_HIDE_BILE_LENS=1: skip the Bloat bile camera-lens particles, a
@@ -2501,8 +2507,39 @@ void SplitBeforeEye(unsigned eye) {
 void SplitAfterEye(unsigned eye) {
     if (dlss.Active()) renderQueue.Enqueue([eye] { CopyEyeDepth(eye); });
 }
+// Game thread, per single-pass pair: each eye's rect and field in the pair's
+// target, and where that eye looks. The gaze comes in the head's frame; each
+// eye's own orientation (the runtime may cant the eyes) turns it into that
+// eye's tangents, the same tangents its projection was built from.
+void PublishGazeVrs() {
+    if (!gazeVrs.Enabled() || !demo->stereo.LastPairValid()) return;
+    const auto& atlas=demo->stereo.LastAtlas();
+    const auto& f=demo->frame;
+    if (!f.viewsValid || !atlas.left.width || !atlas.left.height) return;
+    adapter::foveation::Eye eyes[2];
+    const auto field=[](const xr::FovRadians& a) {
+        return adapter::foveation::EyeField{std::tan(a.angleLeft),std::tan(a.angleRight),std::tan(a.angleUp),std::tan(a.angleDown)};
+    };
+    eyes[0].rect={atlas.left.x,atlas.left.y,atlas.left.width,atlas.left.height};
+    eyes[1].rect={atlas.right.x,atlas.right.y,atlas.right.width,atlas.right.height};
+    eyes[0].field=field(f.eyeLeft.fov);
+    eyes[1].field=field(f.eyeRight.fov);
+    bool gaze=f.gazeValid && f.headPoseValid && f.eyeLeft.poseValid && f.eyeRight.poseValid;
+    if (gaze) {
+        const kf2vr::Vec3 inTracking=f.head.rot.Rotate(f.gazeInHead);
+        const kf2vr::Quat eyeRot[2]{f.eyeLeft.pose.rot,f.eyeRight.pose.rot};
+        for (int e=0;e<2 && gaze;++e) {
+            const kf2vr::Vec3 d=eyeRot[e].Conjugate().Rotate(inTracking);
+            gaze=adapter::foveation::DirectionToTangents(d.x,d.y,d.z,eyes[e].gaze);
+        }
+    }
+    const unsigned atlasWidth=atlas.right.x+atlas.right.width, atlasHeight=atlas.left.y+atlas.left.height;
+    gazeVrs.Publish(eyes,gaze,atlasWidth,atlasHeight);
+    if (++gazeVrsPairs==90 || gazeVrsPairs%2700==0) Log("%s",gazeVrs.Summary().c_str());
+}
 // Single-pass stereo: both eyes from one submission, side by side.
 void QueuePairSnapshot() {
+    PublishGazeVrs();
     std::array<adapter::DlssEyeInput,2> inputs{};
     unsigned outputWidth=0,outputHeight=0;
     const auto& atlas=demo->stereo.LastAtlas();
@@ -2976,6 +3013,8 @@ void PresentDemo(IDXGISwapChain* swapchain) {
         Log("Game XR ready thread=%lu atlas=%ux%u runtime=%s version=%s system=%s recommendedEye=%ux%u",owner,demo->width.load(),demo->height.load(),
             demo->backend.Info().name.c_str(),demo->backend.Info().version.c_str(),demo->backend.Info().system.c_str(),
             demo->backend.RecommendedWidth(),demo->backend.RecommendedHeight());
+        Log("Game XR eye gaze extension=%d headsetSupports=%d",
+            demo->backend.Info().eyeGazeExtension,demo->backend.Info().eyeGazeSupported);
     }
     if (!demo->ready) return;
     if (demo->failureRequested.load(std::memory_order_acquire)) demo->failed=true;
@@ -3425,6 +3464,9 @@ void STDMETHODCALLTYPE HookSetTargets(ID3D11DeviceContext* context,UINT count,ID
         if (demo && dlss.Active()) NoteSceneDepth(count,targets,depth);
     }
     originalSetTargets(context,count,targets,depth);
+    // Every bind on the game's context, whichever thread issues it, so the
+    // mod's own passes on that context always take the pattern off.
+    if (gazeVrs.Enabled() && context==gameContext) gazeVrs.Targets(context,count,targets,depth);
 }
 void STDMETHODCALLTYPE HookDrawIndexed(ID3D11DeviceContext* context,UINT count,UINT start,INT base) {
     adapter::HudTextAlpha::DrawScope alpha;
@@ -4203,6 +4245,29 @@ bool InstallHooks(HINSTANCE module) {
                 reinterpret_cast<void*>(&HookSsrCompute),reinterpret_cast<void**>(&originalSsrCompute)});
             hooks.push_back({contextTable[41],
                 reinterpret_cast<void*>(&HookDispatch),reinterpret_cast<void**>(&originalDispatch)});
+        }
+        {
+            wchar_t mode[16]{}, rings[128]{};
+            const DWORD modeLength=GetEnvironmentVariableW(L"KF2VR_VRS",mode,16);
+            const bool fixed=modeLength && _wcsicmp(mode,L"fixed")==0;
+            const bool requested=modeLength && modeLength<16 && (fixed || _wcsicmp(mode,L"gaze")==0 || _wcsicmp(mode,L"1")==0);
+            adapter::foveation::Rings parsed=adapter::foveation::DefaultRings();
+            const DWORD ringsLength=GetEnvironmentVariableW(L"KF2VR_VRS_RINGS",rings,128);
+            if (ringsLength && ringsLength<128) {
+                std::string text; for (DWORD i=0;i<ringsLength;++i) text+=static_cast<char>(rings[i]<128 ? rings[i] : '?');
+                if (!adapter::foveation::ParseRings(text,parsed)) {
+                    Log("GazeVrs rings=\"%s\" refused; the default rings are used",text.c_str());
+                    parsed=adapter::foveation::DefaultRings();
+                }
+            }
+            std::string why;
+            if (requested && !singlePass) Log("GazeVrs requested without single-pass stereo; off");
+            else if (requested && gazeVrs.Configure(true,fixed ? adapter::GazeVrs::Centre::Fixed : adapter::GazeVrs::Centre::Gaze,parsed,why)) {
+                std::string text;
+                for (int i=0;i<parsed.count;++i) text+=std::to_string(static_cast<int>(parsed.degrees[i]))+":"+adapter::foveation::Name(parsed.rate[i])+",";
+                text+=adapter::foveation::Name(parsed.outer);
+                Log("GazeVrs on centre=%s rings=%s",fixed ? "fixed" : "gaze",text.c_str());
+            }
         }
         singlePassSplit=singlePass && wcsstr(GetCommandLineW(),L"-kf2vr-sp-split")!=nullptr;
         // The game's own two-view lighting matches both eyes' shadows; the

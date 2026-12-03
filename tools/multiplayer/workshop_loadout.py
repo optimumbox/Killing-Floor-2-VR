@@ -181,6 +181,8 @@ def load_preferences(args):
     if getattr(args, "dlss", None) is None:
         mode = saved.get("dlss", "off")
         args.dlss = mode if mode in DLSS_MODES else "off"
+    if getattr(args, "eye_tracked_vrs", None) is None:
+        args.eye_tracked_vrs = saved.get("eye_tracked_vrs", False) is True
     if getattr(args, "hide_bile_lens", None) is None:
         args.hide_bile_lens = saved.get("hide_bile_lens", True) is not False
     if getattr(args, "hide_blood_lens", None) is None:
@@ -247,6 +249,7 @@ def save_preferences(args):
         "dlss_sharpness": int(getattr(args, "dlss_sharpness", None) or 0),
         "hide_bile_lens": getattr(args, "hide_bile_lens", True) is not False,
         "hide_blood_lens": getattr(args, "hide_blood_lens", True) is not False,
+        "eye_tracked_vrs": getattr(args, "eye_tracked_vrs", False) is True,
         "breacher": bool(getattr(args, "breacher", False))})
     # Solo applies no hosted loadout. Remember its common choices without
     # erasing the mods and host settings the next hosted session will use.

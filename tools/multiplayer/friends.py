@@ -281,6 +281,9 @@ def role_environment(environment, role):
         result["KF2VR_HIDE_BILE_LENS"] = "1"
     if role.get("role") == "driver" and role.get("native_adapter") and role.get("hide_blood_lens"):
         result["KF2VR_HIDE_BLOOD_LENS"] = "1"
+    if role.get("role") == "driver" and role.get("native_adapter") and role.get("eye_tracked_vrs"):
+        # Native: NVIDIA variable rate shading around the gaze (single-pass only).
+        result["KF2VR_VRS"] = "gaze"
     if role.get("dlss", "off") != "off" and role.get("role") == "driver" and role.get("native_adapter"):
         # The adapter loads nvngx_dlss.dll from the release's native folder.
         result["KF2VR_DLSS"] = role["dlss"]
@@ -515,6 +518,7 @@ def configure_role(run, name, user, game, args):
             role["dlss_sharpness"] = int(getattr(args, "dlss_sharpness", None) or 0)
             role["hide_bile_lens"] = getattr(args, "hide_bile_lens", True) is not False
             role["hide_blood_lens"] = getattr(args, "hide_blood_lens", True) is not False
+            role["eye_tracked_vrs"] = getattr(args, "eye_tracked_vrs", False) is True
             requested_percent = getattr(args, "eye_render_percent", None)
             role["eye_render_percent"] = import_preferences(configs, eye_percent=requested_percent,
                                                             root=getattr(args, "profile_root", None))
@@ -609,6 +613,8 @@ def parse_options(argv=None):
                              "(saved, initially on)")
     parser.add_argument("--dlss-sharpness", type=int, default=None,
                         help="Sharpening after DLSS, 0 (off) to 100 (saved, initially 0)")
+    parser.add_argument("--eye-tracked-vrs", action=argparse.BooleanOptionalAction, default=None,
+                        help="VR, single-pass: eye-tracked variable rate shading on NVIDIA cards (saved, initially off)")
     parser.add_argument("--hbao", action=argparse.BooleanOptionalAction, default=None,
                         help="HBAO+ ambient occlusion (saved, initially on); VR")
     parser.add_argument("--reflections", action=argparse.BooleanOptionalAction, default=None,
@@ -708,6 +714,8 @@ def parse_options(argv=None):
         parser.error("--dlss-sharpness must be from 0 to 100")
     if args.threaded_render and not args.vr:
         parser.error("--threaded-render requires --vr")
+    if args.eye_tracked_vrs and not args.vr:
+        parser.error("--eye-tracked-vrs requires --vr")
     if (args.eye_render_percent is not None and not args.vr
             and (args.desktop or args.replay_teammate or args.avatar_preview or not (args.host or args.solo))):
         parser.error("--eye-render-percent requires --vr")

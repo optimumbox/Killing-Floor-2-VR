@@ -34,6 +34,9 @@ struct RuntimeInfo {
     std::uint32_t adapterLuidLow=0;
     std::int32_t adapterLuidHigh=0;
     bool stageSpace=false;
+    // XR_EXT_eye_gaze_interaction: offered by the runtime, and the headset's
+    // own answer (XrSystemEyeGazeInteractionPropertiesEXT).
+    bool eyeGazeExtension=false, eyeGazeSupported=false;
 };
 struct FrameCounters {
     std::uint64_t begun=0, ended=0, submitted=0, invalidViews=0, focusLosses=0, referenceSpaceChanges=0;

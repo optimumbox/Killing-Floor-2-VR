@@ -41,6 +41,11 @@ struct FrameState {
     EyeView<frames::EyeR> eyeRight;
     HandState<frames::GripLeft, frames::AimLeft> handLeft;
     HandState<frames::GripRight, frames::AimRight> handRight;
+    // XR_EXT_eye_gaze_interaction: where the eyes look, a unit direction in
+    // the head's frame (+X right, +Y up, -Z forward) at the predicted time.
+    // Valid only while the runtime reports a located gaze this frame.
+    bool gazeValid=false;
+    Vec3 gazeInHead{0.f,0.f,-1.f};
 };
 class IXrBackend {
 public:
