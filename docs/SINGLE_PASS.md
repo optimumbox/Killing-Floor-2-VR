@@ -103,9 +103,12 @@ outer views only. A failure returns to ordinary rendering for the session
 (`QuadViews failed` in native.log).
 
 Every two-view fix above runs over all the views. Shadow maps and the family's
-setup run once. Only the left eye runs occlusion queries; its inner view, from
-the same eye point and inside its field, takes the left eye's culling results
-(`HookOcclusionCull`), and the other two are frustum culled. Exposure, bloom and
+setup run once. Each eye runs occlusion queries on its whole view, the right eye
+in a state of its own (rightEyeLateState), and the renderer reports only that
+view meanwhile. Each inner view, from the same eye point and inside its field,
+takes its eye's culling results (`HookOcclusionCull`). Without the right eye's
+queries it drew about 3,800 static meshes a frame beyond the 330 both eyes
+shared (2026-12-22); `-kf2vr-sp-no-right-culling` returns to that. Exposure, bloom and
 vignette are computed per view.
 
 ### Shared draws
