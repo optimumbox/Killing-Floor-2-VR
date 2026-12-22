@@ -58,7 +58,7 @@ single-view code, so two views in one scene needed the following fixes.
   and accepts depth-only eye clears.
 - **Lens flares in both eyes.** Lens flare components (such as headlight
   rings) fade by the occlusion coverage of their primitive, read through a
-  per-state cache. The right eye's late state runs no queries, so it evaluates
+  per-state cache. The right eye's late state has no flare history, so it evaluates
   the flare occlusion parameter with the left eye's state.
 - **HBAO+ in single-pass.** KF2 uses HBAO+ 2.x, whose output covers the whole
   render target and is only correct for a viewport at the origin. Each eye
