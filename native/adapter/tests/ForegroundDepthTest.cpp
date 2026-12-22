@@ -148,6 +148,16 @@ float4 PS(P p):SV_TARGET { return float4(p.c,1); }
     Test(!policy.Filter(context.Get(),dsv.Get(),flags,1,0) && flags==D3D11_CLEAR_DEPTH,"depth-only clear of both eyes unchanged");
     policy.Begin(false);
     at(left);clear(false);at(right);clear(false);   // inactive: never preserved
+    // Quad views: four rectangles in a 2x2 grid.
+    const D3D11_VIEWPORT quad[4]{{0,0,4,2,0,1},{4,0,4,2,0,1},{0,2,4,2,0,1},{4,2,4,2,0,1}};
+    policy.SetEyes(quad,4);
+    policy.Begin(true);
+    for (const auto& v:quad) { at(v);clear(false); }   // each view's world clear
+    for (const auto& v:quad) { at(v);clear(true); }    // each view's foreground clear
+    policy.Begin(true);
+    at(both);clear(false);                             // one world clear of all four
+    for (const auto& v:quad) { at(v);clear(true); }
+    policy.SetEyes(left,right);
     policy.ClearEyes();
     policy.Begin(true);
     at(left);clear(false);at(right);flags=3;

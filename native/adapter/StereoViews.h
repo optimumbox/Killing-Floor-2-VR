@@ -33,7 +33,7 @@ bool IsValidWorldViewOffset(const Vec3& offset) noexcept;
 // a single-pass pair, allocated once like the player's own (never freed).
 void* AllocateRightEyeViewState(std::uintptr_t baseAddress);
 // Game thread only: one more persistent view state on each call (quad views'
-// inner pair). The caller keeps it; never freed.
+// inner views). The caller keeps it; never freed.
 void* AllocateViewState(std::uintptr_t baseAddress);
 
 // Pure calculation, exposed for offline validation. Matrices use UE3's
@@ -53,12 +53,15 @@ class StereoViews {
 public:
     // false: no submission occurred; caller can run the original stock path.
     // true: originalSubmit was called exactly once, with two copied eye views.
+    // inner (quad views): the same head and eyes with narrower fields. Four
+    // views then share the submission, in a 2x2 grid of the stock rectangle:
+    // the two eyes on top, their inner views below.
     // Engine exceptions propagate; RAII restores the family during unwinding.
     bool SubmitStereoPair(void* family, const xr::FrameState& frame,
                           pinned::SubmitSceneFamilyFn originalSubmit,
                           void* canvas, std::uintptr_t baseAddress,
                           std::string& error, const AppliedHeadAim* appliedAim = nullptr,
-                          const Vec3& worldViewOffset = {});
+                          const Vec3& worldViewOffset = {}, const xr::FrameState* inner = nullptr);
     void ResetReference() noexcept;
     void SetSingleViewDiagnostic(bool enabled, unsigned eye=0) noexcept { singleViewDiagnostic_=enabled; singleEye_=eye?1:0; }
     bool ReferenceReady() const noexcept { return referenceReady_; }
@@ -72,6 +75,10 @@ public:
     // Unjittered matrices of the most recent two-view (single-pass) submission.
     const std::array<EyeMatrices, 2>& LastPair() const noexcept { return lastPair_; }
     bool LastPairValid() const noexcept { return lastPairValid_; }
+    // The same submission's inner views, when it had them: matrices and rects.
+    const std::array<EyeMatrices, 2>& LastInner() const noexcept { return lastInner_; }
+    const StereoAtlas& LastInnerAtlas() const noexcept { return lastInnerAtlas_; }
+    bool LastInnerValid() const noexcept { return lastInnerValid_; }
     // Single-pass stereo: submit the two eye views of one viewport draw as two
     // one-view scene submissions (one renderer each, as in sequential passes)
     // instead of one two-view family. The callbacks run on the game thread
@@ -84,9 +91,6 @@ public:
     // persistent view state (occlusion history, per-frame lists, exposure),
     // instead of sharing the stock one with the left eye.
     void SetSeparateRightState(bool enabled) noexcept { separateRightState_=enabled; }
-    // Quad views: the next pairs' views use this state instead of the player's
-    // (its own occlusion history); null returns to the player's.
-    void SetPairState(void* state) noexcept { pairState_=state; }
 
 private:
     HeadInTracking initialHead_{};
@@ -99,9 +103,11 @@ private:
     bool lastSubmittedValid_=false;
     std::array<EyeMatrices, 2> lastPair_{};
     bool lastPairValid_=false;
+    std::array<EyeMatrices, 2> lastInner_{};
+    StereoAtlas lastInnerAtlas_{};
+    bool lastInnerValid_=false;
     bool splitSubmit_=false;
     bool separateRightState_=false;
-    void* pairState_=nullptr;
     EyeSubmitCallback beforeEye_=nullptr, afterEye_=nullptr;
 };
 

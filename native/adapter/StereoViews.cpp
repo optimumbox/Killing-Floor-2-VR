@@ -296,8 +296,10 @@ bool BuildStereoMatrices(const pinned::NativeMatrix4& baseView,
 bool StereoViews::SubmitStereoPair(void* familyPointer, const xr::FrameState& frame,
                                   pinned::SubmitSceneFamilyFn originalSubmit,
                                   void* canvas, std::uintptr_t baseAddress, std::string& error,
-                                  const AppliedHeadAim* appliedAim, const Vec3& worldViewOffset) {
+                                  const AppliedHeadAim* appliedAim, const Vec3& worldViewOffset,
+                                  const xr::FrameState* inner) {
     error.clear();
+    if (singleViewDiagnostic_ || splitSubmit_) inner = nullptr;
     if (!baseAddress || !originalSubmit || !canvas ||
         !Accessible(familyPointer, pinned::family::kStaticPrefixSize, true)) {
         error = "Stereo family or submission boundary is unavailable";
@@ -339,6 +341,10 @@ bool StereoViews::SubmitStereoPair(void* familyPointer, const xr::FrameState& fr
     if (!BuildStereoMatrices(view.viewMatrix, view.projectionMatrix, candidateReference, frame, matrices, error,
                              appliedAim ? appliedAim->cameraRotation : Quat{}, worldViewOffset))
         return false;
+    std::array<EyeMatrices, 2> innerMatrices{};
+    if (inner && !BuildStereoMatrices(view.viewMatrix, view.projectionMatrix, candidateReference, *inner, innerMatrices, error,
+                                      appliedAim ? appliedAim->cameraRotation : Quat{}, worldViewOffset))
+        return false;
     if (baseAddress > (std::numeric_limits<std::uintptr_t>::max)() - build::Rva(pinned::kSceneViewCopyConstructRva) ||
         !Executable(baseAddress+build::Rva(pinned::kSceneViewCopyConstructRva)) ||
         !Executable(baseAddress+build::Rva(pinned::kSceneViewDestructRva)) ||
@@ -346,29 +352,30 @@ bool StereoViews::SubmitStereoPair(void* familyPointer, const xr::FrameState& fr
         error = "Pinned view functions are not executable";
         return false;
     }
+    const std::uint32_t eyeHeight = inner ? height / 2 : height;
     const StereoAtlas atlas=singleViewDiagnostic_ ? StereoAtlas{{x,y,width,height},{x,y,width,height}} :
-        StereoAtlas{{x, y, width / 2, height}, {x + width / 2, y, width - width / 2, height}};
+        StereoAtlas{{x, y, width / 2, eyeHeight}, {x + width / 2, y, width - width / 2, eyeHeight}};
+    StereoAtlas innerAtlas = atlas;
+    innerAtlas.left.y = innerAtlas.right.y = y + eyeHeight;
     auto copy = reinterpret_cast<CopyView>(baseAddress+build::Rva(pinned::kSceneViewCopyConstructRva));
     auto destroy = reinterpret_cast<DestroyView>(baseAddress+build::Rva(pinned::kSceneViewDestructRva));
     auto initialize = reinterpret_cast<InitializeView>(baseAddress+build::Rva(pinned::kSceneViewInitializeRva));
     std::array<float, 2> random{};
     pinned::ReadField(bytes, 0x1a8, random);
-    ViewCopy left(destroy), right(destroy);
+    ViewCopy left(destroy), right(destroy), innerLeft(destroy), innerRight(destroy);
     left.Construct(copy, source);
     // Sequential stereo submits one selected eye here. Do not copy or
     // initialize an unused second view, including its engine-global effects.
     if (!singleViewDiagnostic_) right.Construct(copy, source);
+    if (inner) { innerLeft.Construct(copy, source); innerRight.Construct(copy, source); }
     // Both views in one renderer must not share one state: KF2's per-view
     // setup resets the state's per-frame lists and the right eye would read
     // the left eye's occlusion results. Only when the stock view has a state.
     if (!singleViewDiagnostic_ && !splitSubmit_ && separateRightState_ && view.state)
         if (void* state = RightEyeViewState(baseAddress)) right.Set(pinned::view::kState, state);
-    if (!singleViewDiagnostic_ && pairState_ && view.state) {
-        left.Set(pinned::view::kState, pairState_);
-        right.Set(pinned::view::kState, pairState_);
-    }
     lastSubmittedValid_ = false;
     lastPairValid_ = false;
+    lastInnerValid_ = false;
     lastSubmitted_ = matrices[singleViewDiagnostic_?singleEye_:0];
     lastPair_ = matrices;
     // DLSS: the engine draws with the jittered projection; the recorded pair
@@ -380,7 +387,17 @@ bool StereoViews::SubmitStereoPair(void* familyPointer, const xr::FrameState& fr
     }
     ConfigureEye(left, drawn[singleViewDiagnostic_?singleEye_:0], atlas.left, random, initialize);
     if (!singleViewDiagnostic_) ConfigureEye(right, drawn[1], atlas.right, random, initialize);
-    void* eyes[]{left.Data(), singleViewDiagnostic_?nullptr:right.Data()};
+    if (inner) {
+        std::array<EyeMatrices, 2> drawnInner = innerMatrices;
+        if (jitterX_ != 0.0f || jitterY_ != 0.0f) {
+            ApplyDlssJitter(drawnInner[0].projection, {jitterX_, jitterY_}, innerAtlas.left.width, innerAtlas.left.height);
+            ApplyDlssJitter(drawnInner[1].projection, {jitterX_, jitterY_}, innerAtlas.right.width, innerAtlas.right.height);
+        }
+        ConfigureEye(innerLeft, drawnInner[0], innerAtlas.left, random, initialize);
+        ConfigureEye(innerRight, drawnInner[1], innerAtlas.right, random, initialize);
+    }
+    void* eyes[]{left.Data(), singleViewDiagnostic_?nullptr:right.Data(),
+                 inner?innerLeft.Data():nullptr, inner?innerRight.Data():nullptr};
     // Declared after the copies: on every C++ unwind, restore family ownership
     // before destructing any copied view or its inner engine allocations.
     FamilyViewsRestore restore(familyPointer);
@@ -393,7 +410,7 @@ bool StereoViews::SubmitStereoPair(void* familyPointer, const xr::FrameState& fr
             if (afterEye_) afterEye_(eye);
         }
     } else {
-        restore.Set(eyes,singleViewDiagnostic_?1:2);
+        restore.Set(eyes,singleViewDiagnostic_?1:inner?4:2);
         originalSubmit(canvas, familyPointer);
         restore.Restore();
     }
@@ -402,6 +419,9 @@ bool StereoViews::SubmitStereoPair(void* familyPointer, const xr::FrameState& fr
     lastAtlas_ = atlas;
     lastSubmittedValid_ = singleViewDiagnostic_;
     lastPairValid_ = !singleViewDiagnostic_;
+    lastInner_ = innerMatrices;
+    lastInnerAtlas_ = innerAtlas;
+    lastInnerValid_ = inner != nullptr;
     return true;
 }
 

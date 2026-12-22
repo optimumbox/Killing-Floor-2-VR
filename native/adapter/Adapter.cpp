@@ -1,4 +1,5 @@
 #include "ReplayInput.h"
+#include <bit>
 #include <fstream>
 #include "MotionClip.h"
 #include "MotionRuntime.h"
@@ -177,13 +178,13 @@ adapter::foveation::Policy gazePolicy;
 adapter::foveation::PolicyConfig gazePolicyConfig;
 float dlssGazePixel[2][2]{};
 bool dlssGazeValid=false;
-// KF2VR_QUAD_VIEWS=1 (single-pass only): a second pair per frame for a window
-// around the gaze, KF2VR_QUAD_VIEWS_SIZE percent of each axis at full density;
-// the ordinary pair draws the whole field at the same pixel size. A failure
-// returns to ordinary rendering for the session.
+// KF2VR_QUAD_VIEWS=1 (single-pass only): four views in one submission. The two
+// eyes' whole fields at low density, and for each eye a window around the gaze,
+// KF2VR_QUAD_VIEWS_SIZE percent of each axis, at full density. All four have
+// one size, in a 2x2 grid. A failure returns to ordinary rendering for the
+// session.
 struct QuadFrame {
-    bool active=false;           // This frame's outer pair is drawn at the quad size.
-    bool inner=false;            // Its inner pair was submitted.
+    bool active=false;           // This frame draws the four views.
     adapter::QuadWindow window[2]{};
     unsigned outputWidth=0, outputHeight=0;
 };
@@ -193,10 +194,10 @@ float quadFeather=.2f;
 std::atomic<bool> quadFailed{false};
 QuadFrame quadFrame;                              // Game thread.
 adapter::foveation::CropState quadPlace[2];       // Game thread.
-std::atomic<void*> quadState{nullptr}, quadLateState{nullptr};
-bool quadInnerPass=false;                         // Render thread, in command order.
+// The inner views' own states for late passes, as rightEyeLateState.
+std::atomic<void*> innerLateStates[2]{};
 adapter::QuadViews quadViews;                     // Render thread.
-std::atomic<std::uint64_t> quadInnerPairs{0}, quadComposed{0}, quadOuterOnly{0};
+std::atomic<std::uint64_t> quadFrames{0}, quadComposed{0}, quadHidden{0};
 bool QuadActive() { return quadEnabled && !quadFailed.load(std::memory_order_acquire); }
 void QuadFail(const std::string& why);
 // One eye's size in the headset image, and the size of each quad view of it.
@@ -1413,6 +1414,7 @@ void EnsureEyeResolution() {
         height=adapter::DlssRenderExtent(height,dlss.Mode());
     }
     if (singlePass) width*=2; // Both eyes side by side in one target.
+    if (QuadActive()) height*=2; // Their inner views below them.
     demo->stereo.SetSplitSubmit(singlePass && singlePassSplit,&SplitBeforeEye,&SplitAfterEye);
     demo->stereo.SetSeparateRightState(singlePass && !singlePassSplit && singlePassSeparateState);
     if (!width || !height) return;
@@ -2238,7 +2240,7 @@ bool BeginDemoFrame(xr::FrameState& frame) {
     if (benchmarkFile) FreezeBenchmarkView(frame);
     return true;
 }
-void SubmitQuadInner(void* canvas,void* family,const adapter::AppliedHeadAim& applied);
+void PrepareQuad(xr::FrameState& inner);
 void HookSubmit(void* canvas,void* family) {
     adapter::timing::Scope timing(adapter::timing::SceneSetup);
     // The scene's own depth clears run wherever its draw executes; bracket them
@@ -2393,12 +2395,11 @@ void HookSubmit(void* canvas,void* family) {
                     if (singlePass && singlePassOcclusion && !rightEyeLateState.load(std::memory_order_relaxed))
                         rightEyeLateState.store(adapter::AllocateRightEyeViewState(gameBase),std::memory_order_release);
                     quadFrame={};
-                    if (QuadActive() && aimReady && demo->frame.shouldRender && demo->frame.viewsValid)
-                        SubmitQuadInner(canvas,family,applied);
+                    xr::FrameState inner{};
+                    if (QuadActive() && aimReady && demo->frame.shouldRender && demo->frame.viewsValid) PrepareQuad(inner);
                     if (aimReady && demo->frame.shouldRender && demo->frame.viewsValid &&
-                        demo->pending && generation==demo->resizeGeneration &&
                         demo->stereo.SubmitStereoPair(family,demo->frame,SubmitEye,canvas,gameBase,error,&applied,
-                            demo->renderWorldViewOffset)) {
+                            demo->renderWorldViewOffset,quadFrame.active ? &inner : nullptr)) {
                         // Resize can be reentrant inside engine submission. It
                         // already ended that frame; never revive its old atlas.
                         demo->atlasReady=demo->pending && generation==demo->resizeGeneration;
@@ -2591,16 +2592,16 @@ PairGaze UpdatePairGaze(const xr::FrameState& f) {
     out.smoothValid=posed && policy.smoothValid && intoEye(policy.smooth,0,out.smooth[0]) && intoEye(policy.smooth,1,out.smooth[1]);
     return out;
 }
-// Render thread: one finished view of a quad pair, from its half of the game's
+// Render thread: one finished quad view, from its rectangle of the game's
 // target into its own texture (through DLSS when on).
 bool QuadStore(adapter::QuadViews::Layer layer,unsigned eye,const adapter::DlssEyeInput& input,unsigned viewWidth,unsigned viewHeight,
-               unsigned sourceX,unsigned sourceWidth) {
+               const adapter::EyeRect& from) {
     if (!demo->ready) return false;
     auto* swapchain=demo->ownerSwapchain.load(std::memory_order_acquire);
     ComPtr<ID3D11Texture2D> source;
     if (!swapchain || FAILED(swapchain->GetBuffer(0,IID_PPV_ARGS(&source)))) return false;
     D3D11_TEXTURE2D_DESC d{}; source->GetDesc(&d);
-    if (d.SampleDesc.Count!=1 || !sourceWidth || sourceX>d.Width || sourceWidth>d.Width-sourceX) return false;
+    if (d.SampleDesc.Count!=1 || !from.width || !from.height || from.x+from.width>d.Width || from.y+from.height>d.Height) return false;
     DXGI_FORMAT unorm=DXGI_FORMAT_UNKNOWN;
     switch (d.Format) {
     case DXGI_FORMAT_R8G8B8A8_TYPELESS: case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: unorm=DXGI_FORMAT_R8G8B8A8_UNORM; break;
@@ -2619,9 +2620,9 @@ bool QuadStore(adapter::QuadViews::Layer layer,unsigned eye,const adapter::DlssE
             static_cast<unsigned long long>(dlssFailures),dlss.Active()?1:0,error.c_str());
         error.clear();
     }
-    auto* target=quadViews.Target(demo->backend.Device(),layer,eye,sourceWidth,d.Height,unorm,error);
+    auto* target=quadViews.Target(demo->backend.Device(),layer,eye,from.width,from.height,unorm,error);
     if (!target) { QuadFail(error); return false; }
-    const D3D11_BOX box{sourceX,0,0,sourceX+sourceWidth,d.Height,1};
+    const D3D11_BOX box{from.x,from.y,0,from.x+from.width,from.y+from.height,1};
     demo->backend.Context()->CopySubresourceRegion(target,0,0,0,0,source.Get(),0,&box);
     quadViews.MarkReady(layer,eye);
     return true;
@@ -2631,7 +2632,7 @@ bool QuadFinish(unsigned eye,const QuadFrame& frame) {
     if (!demo->ready) return false;
     std::string error;
     auto* image=quadViews.Compose(demo->backend.Device(),demo->backend.Context(),eye,
-        frame.inner ? frame.window[eye] : adapter::QuadWindow{},frame.outputWidth,frame.outputHeight,
+        frame.window[eye],frame.outputWidth,frame.outputHeight,
         quadFeather,error);
     if (!image) { QuadFail(error); return false; }
     D3D11_TEXTURE2D_DESC d{}; image->GetDesc(&d);
@@ -2639,44 +2640,44 @@ bool QuadFinish(unsigned eye,const QuadFrame& frame) {
     if (!EnsureEyeAtlas(d,frame.outputWidth,frame.outputHeight,rgba ? DXGI_FORMAT_R8G8B8A8_TYPELESS : DXGI_FORMAT_B8G8R8A8_TYPELESS,
             rgba ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_B8G8R8A8_UNORM_SRGB)) { QuadFail("the headset atlas could not be made"); return false; }
     demo->backend.Context()->CopySubresourceRegion(demo->eyeAtlas.Get(),0,eye*frame.outputWidth,0,0,image,0,nullptr);
-    if (eye==1) (frame.inner ? quadComposed : quadOuterOnly).fetch_add(1);
+    if (eye==1) quadComposed.fetch_add(1);
     return SUCCEEDED(demo->backend.Device()->GetDeviceRemovedReason());
 }
-// Game thread: the DLSS inputs of the pair just submitted.
-std::array<adapter::DlssEyeInput,2> PairDlssInputs() {
+// Game thread: the DLSS inputs of the two eyes just submitted, or of their
+// inner views.
+std::array<adapter::DlssEyeInput,2> PairDlssInputs(bool inner=false) {
     std::array<adapter::DlssEyeInput,2> inputs{};
-    const auto& atlas=demo->stereo.LastAtlas();
+    const auto& atlas=inner ? demo->stereo.LastInnerAtlas() : demo->stereo.LastAtlas();
+    const auto& views=inner ? demo->stereo.LastInner() : demo->stereo.LastPair();
     const unsigned eyeWidth=atlas.left.width;
-    if (dlss.Active() && demo->stereo.LastPairValid() && atlas.left.x==0 && atlas.left.y==0 && eyeWidth &&
-        atlas.right.x==eyeWidth && atlas.right.y==0 && atlas.right.width==eyeWidth && atlas.left.height) {
+    if (dlss.Active() && (inner ? demo->stereo.LastInnerValid() : demo->stereo.LastPairValid()) && atlas.left.x==0 && eyeWidth &&
+        atlas.right.x==eyeWidth && atlas.right.y==atlas.left.y && atlas.right.width==eyeWidth && atlas.left.height) {
         for (unsigned eye=0;eye<2;++eye) {
             auto& input=inputs[eye];
-            input.view=demo->stereo.LastPair()[eye].view;
-            input.projection=demo->stereo.LastPair()[eye].projection;
+            input.view=views[eye].view;
+            input.projection=views[eye].projection;
             input.jitter=dlssJitter;
-            input.renderX=eye*eyeWidth; input.renderWidth=eyeWidth; input.renderHeight=atlas.left.height;
+            input.renderX=eye*eyeWidth; input.renderY=atlas.left.y; input.renderWidth=eyeWidth; input.renderHeight=atlas.left.height;
             input.valid=true;
         }
     }
     return inputs;
 }
-// Game thread, before the ordinary (outer) pair: place each eye's window on
-// its gaze, submit the inner pair and keep its two images. It uses a view
-// state of its own, so its occlusion queries never meet the outer pair's.
-void SubmitQuadInner(void* canvas,void* family,const adapter::AppliedHeadAim& applied) {
+// Game thread, before the submission: place each eye's window on its gaze.
+// inner: this frame with each eye's field narrowed to its window.
+void PrepareQuad(xr::FrameState& inner) {
     quadFrame.outputWidth=EyeOutputWidth(); quadFrame.outputHeight=EyeOutputHeight();
     const unsigned viewWidth=ViewOutput(quadFrame.outputWidth), viewHeight=ViewOutput(quadFrame.outputHeight);
     unsigned renderWidth=viewWidth, renderHeight=viewHeight;
     if (dlss.Active()) { renderWidth=adapter::DlssRenderExtent(renderWidth,dlss.Mode()); renderHeight=adapter::DlssRenderExtent(renderHeight,dlss.Mode()); }
     // The target still has another size (first frame, a failed resize): draw as usual.
-    if (demo->width.load()!=renderWidth*2 || demo->height.load()!=renderHeight) return;
-    quadFrame.active=true;
-    if (viewWidth>=quadFrame.outputWidth && viewHeight>=quadFrame.outputHeight) return;
-    if (!quadState.load()) quadState.store(adapter::AllocateViewState(gameBase),std::memory_order_release);
-    if (!quadLateState.load()) quadLateState.store(adapter::AllocateViewState(gameBase),std::memory_order_release);
-    if (!quadState.load() || !quadLateState.load()) { QuadFail("no view state for the inner views"); return; }
+    if (demo->width.load()!=renderWidth*2 || demo->height.load()!=renderHeight*2) return;
+    for (auto& state:innerLateStates) {
+        if (!state.load(std::memory_order_relaxed)) state.store(adapter::AllocateViewState(gameBase),std::memory_order_release);
+        if (!state.load(std::memory_order_relaxed)) { QuadFail("no view state for the inner views"); return; }
+    }
     const auto gaze=UpdatePairGaze(demo->frame);
-    xr::FrameState inner=demo->frame;
+    inner=demo->frame;
     xr::FovRadians* fovs[2]{&inner.eyeLeft.fov,&inner.eyeRight.fov};
     for (int eye=0;eye<2;++eye) {
         const auto field=FieldOf(*fovs[eye]);
@@ -2689,29 +2690,12 @@ void SubmitQuadInner(void* canvas,void* family,const adapter::AppliedHeadAim& ap
         fovs[eye]->angleLeft=std::atan(part.tanLeft); fovs[eye]->angleRight=std::atan(part.tanRight);
         fovs[eye]->angleUp=std::atan(part.tanUp); fovs[eye]->angleDown=std::atan(part.tanDown);
     }
-    const auto generation=demo->resizeGeneration.load();
-    std::string error;
-    renderQueue.Enqueue([] { quadInnerPass=true; });
-    demo->stereo.SetPairState(quadState.load());
-    struct Restore { ~Restore() { demo->stereo.SetPairState(nullptr); renderQueue.Enqueue([] { quadInnerPass=false; }); } } restore;
-    if (!demo->stereo.SubmitStereoPair(family,inner,SubmitEye,canvas,gameBase,error,&applied,demo->renderWorldViewOffset)) {
-        if (!error.empty()) QuadFail(error);
-        return;
-    }
-    if (!demo->pending || generation!=demo->resizeGeneration) return;
-    quadFrame.inner=true;
-    const auto count=quadInnerPairs.fetch_add(1)+1;
-    if (Interesting(count) || count%2700==0) Log("QuadViews pairs=%llu composed=%llu outerOnly=%llu view=%ux%u render=%ux%u output=%ux%u window=%d,%d/%d,%d gaze=%d",
-        static_cast<unsigned long long>(count),static_cast<unsigned long long>(quadComposed.load()),static_cast<unsigned long long>(quadOuterOnly.load()),
+    quadFrame.active=true;
+    const auto count=quadFrames.fetch_add(1)+1;
+    if (Interesting(count) || count%2700==0) Log("QuadViews frames=%llu submits=1 composed=%llu innerHiddenByOuter=%llu view=%ux%u render=%ux%u output=%ux%u window=%d,%d/%d,%d gaze=%d",
+        static_cast<unsigned long long>(count),static_cast<unsigned long long>(quadComposed.load()),static_cast<unsigned long long>(quadHidden.load()),
         viewWidth,viewHeight,renderWidth,renderHeight,quadFrame.outputWidth,quadFrame.outputHeight,
         quadFrame.window[0].x,quadFrame.window[0].y,quadFrame.window[1].x,quadFrame.window[1].y,gaze.smoothValid ? 1 : 0);
-    const auto inputs=PairDlssInputs();
-    const unsigned eyeWidth=demo->stereo.LastAtlas().left.width;
-    renderQueue.Enqueue([inputs,viewWidth,viewHeight,eyeWidth,keep=keepWorldDepthRequested] {
-        for (unsigned eye=0;eye<2;++eye) QuadStore(adapter::QuadViews::Inner,eye,inputs[eye],viewWidth,viewHeight,eye*eyeWidth,eyeWidth);
-        // The outer pair's renderer clears the shared depth target again.
-        foregroundDepth.Begin(keep);
-    });
 }
 // Game thread, per single-pass pair: each eye's rect and field in the pair's
 // target, and where that eye looks. The gaze comes in the head's frame; each
@@ -2808,12 +2792,17 @@ void QueuePairSnapshot() {
         outputWidth=EyeOutputWidth();
         outputHeight=EyeOutputHeight();
     }
-    renderQueue.Enqueue([inputs,outputWidth,outputHeight,eyeWidth,quad=quadFrame] {
+    QuadFrame quad=quadFrame;
+    quad.active=quad.active && demo->stereo.LastInnerValid();
+    const auto innerInputs=PairDlssInputs(true);
+    const auto outerRects=demo->stereo.LastAtlas(), innerRects=demo->stereo.LastInnerAtlas();
+    renderQueue.Enqueue([inputs,innerInputs,outerRects,innerRects,outputWidth,outputHeight,eyeWidth,quad] {
         for (unsigned eye=0;eye<2;++eye) {
             if (quad.active) {
-                const unsigned viewWidth=quad.window[eye].width ? quad.window[eye].width : quad.outputWidth;
-                const unsigned viewHeight=quad.window[eye].height ? quad.window[eye].height : quad.outputHeight;
-                demo->render.eyeCopied[eye]=QuadStore(adapter::QuadViews::Outer,eye,inputs[eye],viewWidth,viewHeight,eye*eyeWidth,eyeWidth) &&
+                const auto& w=quad.window[eye];
+                demo->render.eyeCopied[eye]=
+                    QuadStore(adapter::QuadViews::Inner,eye,innerInputs[eye],w.width,w.height,eye ? innerRects.right : innerRects.left) &&
+                    QuadStore(adapter::QuadViews::Outer,eye,inputs[eye],w.width,w.height,eye ? outerRects.right : outerRects.left) &&
                     QuadFinish(eye,quad);
                 if (!demo->render.eyeCopied[eye]) Log("Quad views eye snapshot failed: %s",eye?"right":"left");
                 continue;
@@ -3643,7 +3632,7 @@ void STDMETHODCALLTYPE HookClearDepth(ID3D11DeviceContext* context,ID3D11DepthSt
         Log("Foreground world depth preserved count=%llu",static_cast<unsigned long long>(preservedForegroundDepth));
     if (!flags) return;
     originalClearDepth(context,view,flags,depth,stencil);
-    if ((flags&D3D11_CLEAR_DEPTH) && eyeMask.Enabled() && !quadInnerPass && context==gameContext && OnRenderCommandThread())
+    if ((flags&D3D11_CLEAR_DEPTH) && eyeMask.Enabled() && context==gameContext && OnRenderCommandThread())
         eyeMask.AfterClear(context,view,depth,nullptr,originalSetTargets,originalDraw);
 }
 // D3D11 RHIClear (0xcb60e0, RHI slot 0x7b8: rhi, bClearColor, color, bClearDepth,
@@ -3675,7 +3664,7 @@ void HookRhiClear(void* rhi,std::uint32_t clearColor,const float* color,std::uin
     // The clear quad covers the viewport: the eye mask goes into the eyes it covered.
     ComPtr<ID3D11DepthStencilView> masked;
     D3D11_VIEWPORT viewport{}; UINT viewports=1;
-    if (clearDepth && eyeMask.Enabled() && !quadInnerPass && gameContext && OnRenderCommandThread()) {
+    if (clearDepth && eyeMask.Enabled() && gameContext && OnRenderCommandThread()) {
         gameContext->OMGetRenderTargets(0,nullptr,&masked);
         gameContext->RSGetViewports(&viewports,&viewport);
     }
@@ -3799,7 +3788,7 @@ void HookRenderLighting(void* renderer,std::int32_t dpg,std::uint32_t* flags) {
         auto* base=static_cast<std::byte*>(renderer);
         std::byte* views=nullptr;std::int32_t count=0;
         std::memcpy(&views,base+viewsData,sizeof(views));std::memcpy(&count,base+viewsCount,sizeof(count));
-        if (views && count==2) {
+        if (views && (count==2 || count==4)) {
             // Restore the renderer's own view array on every exit path.
             struct Restore {
                 std::byte* base; std::byte* views; std::int32_t count;
@@ -3812,7 +3801,7 @@ void HookRenderLighting(void* renderer,std::int32_t dpg,std::uint32_t* flags) {
                 originalRenderLighting(renderer,dpg,flags);
             }
             if (Interesting(++singlePassLightingSplits))
-                Log("SinglePass lighting split count=%llu views=2",static_cast<unsigned long long>(singlePassLightingSplits));
+                Log("SinglePass lighting split count=%llu views=%d",static_cast<unsigned long long>(singlePassLightingSplits),count);
             return;
         }
     }
@@ -3830,8 +3819,10 @@ void HookRenderLighting(void* renderer,std::int32_t dpg,std::uint32_t* flags) {
 using InitViewsFn=std::uint64_t(*)(void*);
 InitViewsFn originalInitViews=nullptr;
 std::uint64_t singlePassVisibilityPairs=0, singlePassHiZOff=0;
-// Render thread: the FViewInfo array of the current two-view renderer, or null.
+// Render thread: the FViewInfo array of the current stereo renderer (two
+// views, or quad views' four: left, right, inner left, inner right), or null.
 std::byte* singlePassPairViews=nullptr;
+int singlePassViewCount=0;
 // DrawDenormalizedQuad (0x8e1bb0): X, Y, SizeX, SizeY, U, V, SizeU, SizeV,
 // TargetSizeX, TargetSizeY, TextureSizeX, TextureSizeY, ClipZ. Positions are
 // pixels relative to the viewport. Some KF2 passes (SPH fluid gore, the
@@ -3846,18 +3837,21 @@ std::uint64_t rightEyeQuadFixes=0;
 void HookQuad(float x,float y,float sizeX,float sizeY,float u,float v,float sizeU,float sizeV,
               std::uint32_t targetX,std::uint32_t targetY,std::uint32_t textureX,std::uint32_t textureY,float clipZ) {
     if (std::byte* views=singlePassPairViews; views && gameContext) {
-        std::int32_t rx=0,ry=0; std::uint32_t w=0,h=0;
-        std::byte* right=views+0x1380;
-        std::memcpy(&rx,right+0x6c,4);std::memcpy(&ry,right+0x70,4);
-        std::memcpy(&w,right+0x74,4);std::memcpy(&h,right+0x78,4);
-        if (rx>0 && targetX==w && targetY==h && std::fabs(x-static_cast<float>(rx))<0.5f) {
+        for (int i=1;i<singlePassViewCount;++i) {
+            std::int32_t rx=0,ry=0; std::uint32_t w=0,h=0;
+            std::byte* right=views+i*0x1380;
+            std::memcpy(&rx,right+0x6c,4);std::memcpy(&ry,right+0x70,4);
+            std::memcpy(&w,right+0x74,4);std::memcpy(&h,right+0x78,4);
+            if ((rx<=0 && ry<=0) || targetX!=w || targetY!=h || std::fabs(x-static_cast<float>(rx))>=0.5f ||
+                (singlePassViewCount>2 && std::fabs(y-static_cast<float>(ry))>=0.5f)) continue;
             D3D11_VIEWPORT viewport{}; UINT viewports=1;
             gameContext->RSGetViewports(&viewports,&viewport);
             if (viewports==1 && std::fabs(viewport.TopLeftX-static_cast<float>(rx))<0.5f &&
-                std::fabs(viewport.Width-static_cast<float>(w))<0.5f) {
+                std::fabs(viewport.TopLeftY-static_cast<float>(ry))<0.5f && std::fabs(viewport.Width-static_cast<float>(w))<0.5f) {
                 x-=static_cast<float>(rx); y-=static_cast<float>(ry);
                 if (Interesting(++rightEyeQuadFixes)) Log("SinglePass right-eye quad moved into its viewport count=%llu",
                     static_cast<unsigned long long>(rightEyeQuadFixes));
+                break;
             }
         }
     }
@@ -3881,10 +3875,13 @@ std::uint64_t HookShadowProjection(void* renderer,void* light,void* list,std::ui
     // light (+0x17c id), ProjectedShadowViewRelevance dwords (+0xb4 data, +0xbc
     // count) indexed by the shadow id (+0xa8); the projection (0x9313f0) needs
     // bit 8 and the DPG bit, which setup left clear for a left-eye shadow.
+    struct Other {
+        std::byte* info=nullptr; std::uint32_t* relevance=nullptr; std::int32_t relevanceCount=0;
+        std::uint32_t oldValue=0; bool swapped=false; std::uint32_t local[64];
+    };
     struct Saved {
-        std::byte* shadow; void* dependent; float* fades; std::int32_t count; float pair[2];
-        std::byte* rightInfo; std::uint32_t* relevance; std::int32_t relevanceCount;
-        std::int32_t id; std::uint32_t oldValue; bool swapped; std::uint32_t local[64];
+        std::byte* shadow; void* dependent; float* fades; std::int32_t count; float fade[4];
+        std::int32_t id; Other other[3];
     };
     Saved saved[kMax]; int savedCount=0;
     if (std::byte* views=singlePassPairViews; views && list) {
@@ -3900,37 +3897,44 @@ std::uint64_t HookShadowProjection(void* renderer,void* light,void* list,std::ui
             if (fadeCount<1) continue;
             const float left=(fades ? fades : reinterpret_cast<float*>(shadow+0x518))[0];
             Saved& entry=saved[savedCount++];
-            entry={shadow,dependent,fades,fadeCount,{left,left},nullptr,nullptr,0,-1,0,false,{}};
+            entry.shadow=shadow; entry.dependent=dependent; entry.fades=fades; entry.count=fadeCount; entry.id=-1;
+            for (float& f:entry.fade) f=left;
+            for (auto& other:entry.other) { other.info=nullptr; other.swapped=false; }
             std::int32_t lightId=-1,id=-1;
             std::memcpy(&lightId,static_cast<std::byte*>(light)+0x17c,sizeof(lightId));
             std::memcpy(&id,shadow+0xa8,sizeof(id));
-            std::byte* infos[2]{}; std::int32_t infoCounts[2]{};
-            for (int eye=0;eye<2;++eye) {
-                std::memcpy(&infos[eye],views+eye*0x1380+0x9f8,sizeof(infos[eye]));
-                std::memcpy(&infoCounts[eye],views+eye*0x1380+0xa00,sizeof(infoCounts[eye]));
-            }
-            if (lightId>=0 && id>=0 && infos[0] && infos[1] && lightId<infoCounts[0] && lightId<infoCounts[1]) {
-                std::byte* leftInfo=infos[0]+lightId*0xc4; std::byte* rightInfo=infos[1]+lightId*0xc4;
+            entry.id=id;
+            std::byte* leftInfos=nullptr; std::int32_t leftInfoCount=0;
+            std::memcpy(&leftInfos,views+0x9f8,sizeof(leftInfos));
+            std::memcpy(&leftInfoCount,views+0xa00,sizeof(leftInfoCount));
+            if (lightId>=0 && id>=0 && leftInfos && lightId<leftInfoCount) {
                 std::uint32_t* leftRel=nullptr; std::int32_t leftCount=0;
-                std::uint32_t* rightRel=nullptr; std::int32_t rightCount=0;
-                std::memcpy(&leftRel,leftInfo+0xb4,sizeof(leftRel));std::memcpy(&leftCount,leftInfo+0xbc,sizeof(leftCount));
-                std::memcpy(&rightRel,rightInfo+0xb4,sizeof(rightRel));std::memcpy(&rightCount,rightInfo+0xbc,sizeof(rightCount));
-                if (leftRel && id<leftCount) {
-                    entry.rightInfo=rightInfo; entry.relevance=rightRel; entry.relevanceCount=rightCount; entry.id=id;
+                std::memcpy(&leftRel,leftInfos+lightId*0xc4+0xb4,sizeof(leftRel));
+                std::memcpy(&leftCount,leftInfos+lightId*0xc4+0xbc,sizeof(leftCount));
+                for (int v=1;leftRel && id<leftCount && v<singlePassViewCount;++v) {
+                    std::byte* infos=nullptr; std::int32_t infoCount=0;
+                    std::memcpy(&infos,views+v*0x1380+0x9f8,sizeof(infos));
+                    std::memcpy(&infoCount,views+v*0x1380+0xa00,sizeof(infoCount));
+                    if (!infos || lightId>=infoCount) continue;
+                    Other& other=entry.other[v-1];
+                    std::byte* rightInfo=infos+lightId*0xc4;
+                    std::uint32_t* rightRel=nullptr; std::int32_t rightCount=0;
+                    std::memcpy(&rightRel,rightInfo+0xb4,sizeof(rightRel));std::memcpy(&rightCount,rightInfo+0xbc,sizeof(rightCount));
+                    other.info=rightInfo; other.relevance=rightRel; other.relevanceCount=rightCount;
                     if (rightRel && id<rightCount) {
-                        entry.oldValue=rightRel[id]; rightRel[id]=leftRel[id];
+                        other.oldValue=rightRel[id]; rightRel[id]=leftRel[id];
                     } else if (leftCount<=64) {
-                        for (std::int32_t k=0;k<leftCount;++k) entry.local[k]=rightRel && k<rightCount ? rightRel[k] : 0;
-                        entry.local[id]=leftRel[id]; entry.swapped=true;
-                        std::uint32_t* local=entry.local;
+                        for (std::int32_t k=0;k<leftCount;++k) other.local[k]=rightRel && k<rightCount ? rightRel[k] : 0;
+                        other.local[id]=leftRel[id]; other.swapped=true;
+                        std::uint32_t* local=other.local;
                         std::memcpy(rightInfo+0xb4,&local,sizeof(local));std::memcpy(rightInfo+0xbc,&leftCount,sizeof(leftCount));
-                    } else entry.rightInfo=nullptr;
+                    } else other.info=nullptr;
                 }
             }
-            float* pair=entry.pair; const std::int32_t two=2; void* none=nullptr;
+            float* fade=entry.fade; const std::int32_t all=singlePassViewCount; void* none=nullptr;
             std::memcpy(shadow+0xa0,&none,sizeof(none));
-            std::memcpy(shadow+0x520,&pair,sizeof(pair));
-            std::memcpy(shadow+0x528,&two,sizeof(two));
+            std::memcpy(shadow+0x520,&fade,sizeof(fade));
+            std::memcpy(shadow+0x528,&all,sizeof(all));
         }
         if (savedCount && Interesting(++sharedEyeShadows))
             Log("SinglePass left-eye shadow projected into both eyes count=%llu shadows=%d",
@@ -3944,11 +3948,11 @@ std::uint64_t HookShadowProjection(void* renderer,void* light,void* list,std::ui
                 std::memcpy(shadow+0xa0,&saved[i].dependent,sizeof(void*));
                 std::memcpy(shadow+0x520,&saved[i].fades,sizeof(float*));
                 std::memcpy(shadow+0x528,&saved[i].count,sizeof(std::int32_t));
-                if (std::byte* info=saved[i].rightInfo) {
-                    if (saved[i].swapped) {
-                        std::memcpy(info+0xb4,&saved[i].relevance,sizeof(std::uint32_t*));
-                        std::memcpy(info+0xbc,&saved[i].relevanceCount,sizeof(std::int32_t));
-                    } else saved[i].relevance[saved[i].id]=saved[i].oldValue;
+                for (auto& other:saved[i].other) if (other.info) {
+                    if (other.swapped) {
+                        std::memcpy(other.info+0xb4,&other.relevance,sizeof(std::uint32_t*));
+                        std::memcpy(other.info+0xbc,&other.relevanceCount,sizeof(std::int32_t));
+                    } else other.relevance[saved[i].id]=other.oldValue;
                 }
             }
         }
@@ -3985,7 +3989,8 @@ ID3D11RenderTargetView* QueryRenderTargetView(const void* object) {
     } __except(EXCEPTION_EXECUTE_HANDLER) { view=nullptr; }
     return view;
 }
-bool hbaoRightDone=false; std::uint64_t hbaoBothEyes=0;
+int hbaoOthersDone=0; std::uint64_t hbaoBothEyes=0;
+bool hbaoDepthCopied=false; // This AO pass already copied the whole depth.
 ComPtr<ID3D11Texture2D> hbaoScratch; ComPtr<ID3D11RenderTargetView> hbaoScratchView;
 ID3D11RenderTargetView* hbaoScratchSource=nullptr; std::uint64_t hbaoIsolated=0;
 // HBAO+ sets D3D11 state directly, behind the RHI's state cache. The calls
@@ -4061,7 +4066,8 @@ bool HbaoOffsetEye(void* self,ID3D11DeviceContext* ctx,std::byte* in,const void*
     }
     const D3D11_BOX box{static_cast<UINT>(rect[0]),static_cast<UINT>(rect[1]),0,static_cast<UINT>(rect[0])+w,static_cast<UINT>(rect[1])+h,1};
     const D3D11_BOX origin{0,0,0,w,h,1};
-    ctx->CopyResource(hbaoDepthFull.Get(),depth.Get());
+    if (!hbaoDepthCopied) ctx->CopyResource(hbaoDepthFull.Get(),depth.Get());
+    hbaoDepthCopied=true;
     ctx->CopySubresourceRegion(hbaoDepthEye.Get(),0,0,0,0,hbaoDepthFull.Get(),0,&box);
     ctx->CopySubresourceRegion(hbaoEyeOut.Get(),0,0,0,0,target,0,&box);
     std::byte saved[0x18]; std::memcpy(saved,in+0x4c,sizeof(saved));
@@ -4119,8 +4125,8 @@ std::int32_t HookRenderAoInner(void* self,void* context,void* input,const void* 
     if (std::byte* views=singlePassPairViews; views && input) {
         auto* in=static_cast<std::byte*>(input);
         int eye=-1;
-        for (int i=0;i<2 && eye<0;++i) if (std::memcmp(in+4,views+i*0x1380+0xc0,64)==0) eye=i;
-        ++hbaoCalls[eye<0 ? 2 : eye];
+        for (int i=0;i<singlePassViewCount && eye<0;++i) if (std::memcmp(in+4,views+i*0x1380+0xc0,64)==0) eye=i;
+        ++hbaoCalls[eye<0 ? 2 : eye ? 1 : 0];
         if (eye>=0) {
             std::byte* view=views+eye*0x1380;
             std::int32_t rect[4]{}; std::memcpy(rect,view+0x6c,sizeof(rect));
@@ -4138,10 +4144,13 @@ std::int32_t HookRenderAoInner(void* self,void* context,void* input,const void* 
             // calls, while the right half is still clear, so the right eye
             // lost its lighting. The left eye's call renders both eyes (the
             // right with its own projection); the right eye's call is then done.
-            if (eye==1 && hbaoRightDone) { hbaoRightDone=false; return 0; }
+            if (eye>=1 && hbaoOthersDone>0) { --hbaoOthersDone; return 0; }
+            hbaoDepthCopied=false;
             const auto result=HookRenderAoEye(self,context,input,params,output,mask,rect);
             if (eye==0) {
-                std::byte* right=views+0x1380;
+                hbaoOthersDone=0;
+                for (int other=1;other<singlePassViewCount;++other) {
+                std::byte* right=views+other*0x1380;
                 std::int32_t rightRect[4]{}; std::memcpy(rightRect,right+0x6c,sizeof(rightRect));
                 std::byte savedProjection[64], savedViewport[0x18];
                 std::memcpy(savedProjection,in+4,sizeof(savedProjection)); std::memcpy(savedViewport,in+0x4c,sizeof(savedViewport));
@@ -4151,7 +4160,8 @@ std::int32_t HookRenderAoInner(void* self,void* context,void* input,const void* 
                 std::memcpy(in+0x4c,rightViewport,sizeof(rightViewport));
                 HookRenderAoEye(self,context,input,params,output,mask,rightRect);
                 std::memcpy(in+4,savedProjection,sizeof(savedProjection)); std::memcpy(in+0x4c,savedViewport,sizeof(savedViewport));
-                hbaoRightDone=true;
+                ++hbaoOthersDone;
+                }
                 if (Interesting(++hbaoBothEyes)) Log("SinglePass HBAO+ both eyes before the AO target is read count=%llu",
                     static_cast<unsigned long long>(hbaoBothEyes));
             }
@@ -4197,13 +4207,15 @@ using FlareOcclusionFn=std::uint32_t(*)(void*,void*,void*,void*);
 FlareOcclusionFn originalFlareOcclusion=nullptr;
 std::uint32_t HookFlareOcclusion(void* self,void* primitive,void* unused,void* view) {
     std::byte* views=singlePassPairViews;
-    if (!views || view!=static_cast<void*>(views+0x1380)) return originalFlareOcclusion(self,primitive,unused,view);
+    std::byte* other=nullptr;
+    for (int i=1;views && i<singlePassViewCount && !other;++i) if (view==static_cast<void*>(views+i*0x1380)) other=views+i*0x1380;
+    if (!other) return originalFlareOcclusion(self,primitive,unused,view);
     void* left=nullptr; std::memcpy(&left,views+8,sizeof(left));
-    void* right=nullptr; std::memcpy(&right,views+0x1380+8,sizeof(right));
+    void* right=nullptr; std::memcpy(&right,other+8,sizeof(right));
     if (!left) return originalFlareOcclusion(self,primitive,unused,view);
-    std::memcpy(views+0x1380+8,&left,sizeof(left));
+    std::memcpy(other+8,&left,sizeof(left));
     const auto result=originalFlareOcclusion(self,primitive,unused,view);
-    std::memcpy(views+0x1380+8,&right,sizeof(right));
+    std::memcpy(other+8,&right,sizeof(right));
     return result;
 }
 // Screen-space reflections, compute path (0x3605d0: renderer; KF2's DX11 path,
@@ -4240,12 +4252,12 @@ void HookSsrCompute(void* renderer) {
     auto* base=static_cast<std::byte*>(renderer);
     std::byte* views=nullptr; std::int32_t count=0;
     if (base) { std::memcpy(&views,base+0x6c,sizeof(views)); std::memcpy(&count,base+0x74,sizeof(count)); }
-    if (!views || count!=2 || views!=singlePassPairViews || stereoReflections.Failed()) { originalSsrCompute(renderer); return; }
+    if (!views || count!=singlePassViewCount || views!=singlePassPairViews || stereoReflections.Failed()) { originalSsrCompute(renderer); return; }
     struct Restore {
         std::byte* base; std::byte* views;
         ~Restore() { ssrEyeView=nullptr; std::memcpy(base+0x6c,&views,sizeof(views)); }
     } restore{base,views};
-    for (int eye=0;eye<2;++eye) {
+    for (int eye=0;eye<count;++eye) {
         std::byte* view=views+static_cast<std::size_t>(eye)*0x1380;
         std::memcpy(base+0x6c,&view,sizeof(view));
         ssrEyeView=view;
@@ -4305,7 +4317,7 @@ void HookBeginOcclusionTests(void* renderer) {
     auto* base=static_cast<std::byte*>(renderer);
     std::byte* views=nullptr; std::int32_t count=0;
     if (base) { std::memcpy(&views,base+0x6c,sizeof(views)); std::memcpy(&count,base+0x74,sizeof(count)); }
-    const bool single=views && count==2 && views==singlePassPairViews && singlePassOcclusion
+    const bool single=views && count==singlePassViewCount && views==singlePassPairViews && singlePassOcclusion
         && rightEyeLateState.load(std::memory_order_acquire);
     if (!single) { originalBeginOcclusionTests(renderer); return; }
     const std::int32_t one=1; std::memcpy(base+0x74,&one,sizeof(one));
@@ -4315,27 +4327,61 @@ void HookBeginOcclusionTests(void* renderer) {
     leftQueryConstantsPending=false;
     std::memcpy(base+0x74,&count,sizeof(count));
 }
+// Occlusion culling of one view (0x36a5e0: scene, view), between frustum
+// culling and the draw lists. An inner view lies inside its eye's whole view
+// and has the same eye point, so whatever the left eye's queries hid is hidden
+// in its inner view too, which runs none of its own. Visible primitives are a
+// bit array at view+0x638 (inline words, heap pointer +0x10, bit count +0x18).
+using OcclusionCullFn=std::uint64_t(*)(void*,void*);
+OcclusionCullFn originalOcclusionCull=nullptr;
+std::vector<std::uint32_t> leftVisible; std::int32_t leftVisibleBits=0;
+std::uint64_t HookOcclusionCull(void* scene,void* view) {
+    const auto result=originalOcclusionCull(scene,view);
+    std::byte* views=singlePassPairViews;
+    if (!views || singlePassViewCount!=4 || !singlePassOcclusion) return result;
+    auto* bytes=static_cast<std::byte*>(view);
+    const bool left=bytes==views, innerLeft=bytes==views+2*0x1380;
+    if (!left && !innerLeft) return result;
+    std::uint32_t* words=nullptr; std::int32_t bits=0;
+    std::memcpy(&words,bytes+0x648,sizeof(words)); std::memcpy(&bits,bytes+0x650,sizeof(bits));
+    if (!words) words=reinterpret_cast<std::uint32_t*>(bytes+0x638);
+    if (bits<=0) { if (left) leftVisibleBits=0; return result; }
+    const std::size_t count=(static_cast<std::size_t>(bits)+31)/32;
+    if (left) { leftVisible.assign(words,words+count); leftVisibleBits=bits; return result; }
+    if (bits!=leftVisibleBits) return result;
+    std::uint64_t hidden=0;
+    for (std::size_t i=0;i<count;++i) {
+        hidden+=std::popcount(words[i]&~leftVisible[i]);
+        words[i]&=leftVisible[i];
+    }
+    leftVisibleBits=0;
+    quadHidden.fetch_add(hidden,std::memory_order_relaxed);
+    return result;
+}
 std::uint64_t HookInitViews(void* renderer) {
     constexpr std::size_t viewsData=0x6c, viewsCount=0x74, viewStride=0x1380;
     if (singlePass && renderer) {
         auto* base=static_cast<std::byte*>(renderer);
         std::byte* views=nullptr;std::int32_t count=0;
         std::memcpy(&views,base+viewsData,sizeof(views));std::memcpy(&count,base+viewsCount,sizeof(count));
-        singlePassPairViews=views && count==2 ? views : nullptr;
+        const bool stereo=views && (count==2 || count==4);
+        singlePassPairViews=stereo ? views : nullptr;
+        singlePassViewCount=stereo ? count : 0;
+        leftVisibleBits=0;
         // DLSS needs world depth: tell the foreground-clear guard where each
         // eye's clears land in the shared two-eye depth target.
         if (singlePassPairViews) {
-            D3D11_VIEWPORT eyes[2]{};
-            for (int eye=0;eye<2;++eye) {
+            D3D11_VIEWPORT eyes[4]{};
+            for (int eye=0;eye<count;++eye) {
                 std::int32_t rect[4]{}; std::memcpy(rect,views+eye*viewStride+0x6c,sizeof(rect));
                 eyes[eye]={static_cast<float>(rect[0]),static_cast<float>(rect[1]),
                     static_cast<float>(rect[2]),static_cast<float>(rect[3]),0.0f,1.0f};
             }
-            foregroundDepth.SetEyes(eyes[0],eyes[1]);
+            foregroundDepth.SetEyes(eyes,count);
         } else foregroundDepth.ClearEyes();
         const auto gateOff=*reinterpret_cast<const volatile std::int32_t*>(gameBase+0x1fbafec);
         const auto gateOn=*reinterpret_cast<const volatile std::int32_t*>(gameBase+0x1ec2388);
-        if (views && count==2 && gateOff==0 && gateOn!=0) {
+        if (stereo && gateOff==0 && gateOn!=0) {
             using ViewStep=void(*)(void*,void*);
             using SetStep=void(*)(void*);
             using FamilyStep=void(*)(void*);
@@ -4347,13 +4393,14 @@ std::uint64_t HookInitViews(void* renderer) {
             // With left-eye occlusion, the right eye's state-free pass runs
             // first so the left eye's occlusion pass is the last to touch any
             // shared per-object visibility data before its queries render.
-            // Quad views' inner pair: its left eye has a state of its own, and
-            // so does its right eye's late pass.
-            void* pairState=nullptr; std::memcpy(&pairState,views+8,sizeof(pairState));
-            void* const quadPair=quadState.load(std::memory_order_acquire);
-            void* const pairLate=quadPair && pairState==quadPair ? quadLateState.load(std::memory_order_acquire) :
-                rightEyeLateState.load(std::memory_order_acquire);
-            const bool rightFirst=singlePassOcclusion && pairLate;
+            // Every view but the first runs so, each with a late state of its own.
+            const auto lateState=[](std::int32_t i) {
+                return (i<2 ? rightEyeLateState : innerLateStates[i-2]).load(std::memory_order_acquire);
+            };
+            const bool rightFirst=singlePassOcclusion && lateState(1);
+            // Quad views: the inner left view follows the left eye, whose
+            // culling it reuses (HookOcclusionCull).
+            constexpr std::int32_t quadOrder[4]{1,3,0,2};
             // KF2's GPU HiZ culling (0x327370 -> 0x316510, enabled by
             // 0x1ec2398, set by the settings code at 0x67bb20) culls with
             // views[0] against a HiZ chain of the whole two-eye depth target,
@@ -4368,7 +4415,7 @@ std::uint64_t HookInitViews(void* renderer) {
                 }
             }
             for (std::int32_t step=0;step<count;++step) {
-                const std::int32_t i=rightFirst ? count-1-step : step;
+                const std::int32_t i=!rightFirst ? step : count==4 ? quadOrder[step] : count-1-step;
                 std::byte* view=views+static_cast<std::size_t>(i)*viewStride;
                 // Both eyes share the player's view state. Its occlusion
                 // history holds one pending query per object, so a second
@@ -4385,8 +4432,8 @@ std::uint64_t HookInitViews(void* renderer) {
                 // With left-eye occlusion the right eye's state is restored
                 // as rightEyeLateState, so nothing else touches the left
                 // eye's view state in the frame.
-                const bool stateless=i==1 && !singlePassRightOcclusion && !singlePassSeparateState;
-                void* late=singlePassOcclusion ? pairLate : nullptr;
+                const bool stateless=i>=1 && (i>=2 || (!singlePassRightOcclusion && !singlePassSeparateState));
+                void* late=singlePassOcclusion ? lateState(i<1 ? 1 : i) : nullptr;
                 const bool leftCulls=singlePassOcclusion && late;
                 if (i==0 && !leftCulls && !singlePassLeftOcclusion && !singlePassSeparateState)
                     *reinterpret_cast<std::uint32_t*>(view+0x1218)|=0x30;
@@ -4421,7 +4468,7 @@ std::uint64_t HookInitViews(void* renderer) {
             if (reinterpret_cast<Gate>(gameBase+0x8f95e0)(base+8))
                 reinterpret_cast<FamilyStep>(gameBase+0x949970)(renderer);
             if (Interesting(++singlePassVisibilityPairs))
-                Log("SinglePass visibility pair count=%llu kf2Path=1",static_cast<unsigned long long>(singlePassVisibilityPairs));
+                Log("SinglePass visibility pair count=%llu views=%d kf2Path=1",static_cast<unsigned long long>(singlePassVisibilityPairs),count);
             return reinterpret_cast<Finish>(gameBase+0x8c2a20)(renderer);
         }
     }
@@ -4511,6 +4558,8 @@ bool InstallHooks(HINSTANCE module) {
                 reinterpret_cast<void*>(&HookInitViews),reinterpret_cast<void**>(&originalInitViews)});
             hooks.push_back({reinterpret_cast<void*>(gameBase+0x902560),
                 reinterpret_cast<void*>(&HookBeginOcclusionTests),reinterpret_cast<void**>(&originalBeginOcclusionTests)});
+            hooks.push_back({reinterpret_cast<void*>(gameBase+0x36a5e0),
+                reinterpret_cast<void*>(&HookOcclusionCull),reinterpret_cast<void**>(&originalOcclusionCull)});
             hooks.push_back({reinterpret_cast<void*>(gameBase+0xcd61d0),
                 reinterpret_cast<void*>(&HookViewConstants),reinterpret_cast<void**>(&originalViewConstants)});
             hooks.push_back({reinterpret_cast<void*>(gameBase+0x2a50f0),
@@ -4536,7 +4585,7 @@ bool InstallHooks(HINSTANCE module) {
             quadEnabled=true;
             dlss.ConfigureFovea(false,1.f,0.f,false);
             const double share=quadPercent/100.0;
-            Log("QuadViews on size=%u%% of each axis feather=%.0f%% pixels=%.0f%% of one full view; VRS and foveated DLSS off, eye mask on the outer views only",
+            Log("QuadViews revision=2 on submits=1 size=%u%% of each axis feather=%.0f%% pixels=%.0f%% of one full view; VRS and foveated DLSS off, eye mask on the outer views only",
                 quadPercent,quadFeather*100,200*share*share);
         }
         {

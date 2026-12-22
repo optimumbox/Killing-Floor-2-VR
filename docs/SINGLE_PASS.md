@@ -93,16 +93,17 @@ the headset atlas as PNGs beside `native.log` every 10 seconds).
 
 ## Quad views (experimental, off by default)
 
-`KF2VR_QUAD_VIEWS=1` (launcher: Quad views) submits two single-pass pairs per
-frame at the same size, `KF2VR_QUAD_VIEWS_SIZE` percent of each axis (35-70).
-The inner pair comes first: a window of each eye around the smoothed gaze, at
-full density, with a view state of its own so its occlusion queries and
-history never mix with the player's. Its images are kept, then the ordinary
-pair draws the whole field at low density. `QuadViews.cpp` blends both into the
-headset atlas; DLSS keeps four histories. VRS and foveated DLSS are off, and the
-eye mask applies to the outer pair only. A failure returns to ordinary
-rendering for the session (`QuadViews failed` in native.log).
+`KF2VR_QUAD_VIEWS=1` (launcher: Quad views) submits four views in one family:
+the two eyes' whole fields at low density and, for each eye, a window around the
+smoothed gaze at full density. All four are `KF2VR_QUAD_VIEWS_SIZE` percent
+(35-70) of each axis of the eye's output, in a 2x2 grid (eyes on top, inner
+views below). `QuadViews.cpp` blends each eye's two into the headset atlas; DLSS
+keeps four histories. VRS and foveated DLSS are off, and the eye mask fills the
+outer views only. A failure returns to ordinary rendering for the session
+(`QuadViews failed` in native.log).
 
-Costs: visibility, draw calls and shadow maps run twice. Anything the game
-computes per picture (exposure, bloom, vignette) is computed per view, and 2D
-drawn after the scene reaches the outer views only.
+Every two-view fix above runs over all the views. Shadow maps and the family's
+setup run once. Only the left eye runs occlusion queries; its inner view, from
+the same eye point and inside its field, takes the left eye's culling results
+(`HookOcclusionCull`), and the other two are frustum culled. Exposure, bloom and
+vignette are computed per view.
