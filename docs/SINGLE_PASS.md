@@ -95,6 +95,8 @@ the headset atlas as PNGs beside `native.log` every 10 seconds).
 
 ## Quad views (experimental, off by default)
 
+Adding this to another project: [quad-views-mvr/GUIDE.md](quad-views-mvr/GUIDE.md), with a standalone MVR test program.
+
 `KF2VR_QUAD_VIEWS=1` (launcher: Quad views) submits four views in one family:
 the two eyes' whole fields at low density and, for each eye, a window around the
 smoothed gaze at full density. All four are `KF2VR_QUAD_VIEWS_SIZE` percent
