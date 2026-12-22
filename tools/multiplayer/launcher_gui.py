@@ -185,9 +185,9 @@ def contextual_arguments(arguments, saved, context):
     return result
 
 
-GPU_NOTE = ("NVIDIA only: DLSS and foveated DLSS (RTX cards), eye-tracked VRS (GTX 16 or RTX cards). "
-            "Quad views runs on any card, but its CPU-saving multi-view rendering (MVR) needs an NVIDIA "
-            "GTX 16 or RTX card. Quad views replaces VRS and foveated DLSS while it is on.")
+GPU_NOTE = ("NVIDIA only: DLSS and foveated DLSS (RTX cards), eye-tracked VRS (GTX 16 or RTX cards), "
+            "Quad views (GTX 16 or RTX cards; it needs their multi-view rendering). On other cards these stay "
+            "off and the game renders normally. Quad views replaces VRS and foveated DLSS while it is on.")
 
 
 class Launcher(tk.Tk):
@@ -469,8 +469,8 @@ class Launcher(tk.Tk):
         fields[label] = (box, labels)
 
     def dlss_controls(self, grid, fields):
-        # Which cards run what: DLSS needs RTX, VRS and quad views' shared
-        # drawing need Turing (GTX 16 or RTX); quad views alone runs anywhere.
+        # Which cards run what: DLSS needs RTX, VRS and quad views
+        # (Multi-View Rendering) need Turing (GTX 16 or RTX).
         from workshop_loadout import (VRS_MIN_DEGREES, VRS_MAX_DEGREES, VRS_DEFAULT_DEGREES, VRS_OUTSIDE_LABELS,
                                       FOVEA_MIN_CROP, FOVEA_MAX_CROP, FOVEA_DEFAULT_CROP,
                                       QUAD_MIN_SIZE, QUAD_MAX_SIZE, QUAD_DEFAULT_SIZE)
@@ -557,7 +557,7 @@ class Launcher(tk.Tk):
         fields["Eye mask"] = (None, {})
         row = len(fields)
         self.quad_views = tk.BooleanVar(value=getattr(self.saved, "quad_views", False) is True)
-        ttk.Checkbutton(grid, text="Quad views (fastest on NVIDIA, experimental): full detail only where you look; needs single-pass",
+        ttk.Checkbutton(grid, text="Quad views (NVIDIA only, experimental): full detail only where you look; needs single-pass",
                         variable=self.quad_views).grid(row=row, column=1, sticky="w", pady=self.px(3))
         fields["Quad views"] = (None, {})
         row = len(fields)

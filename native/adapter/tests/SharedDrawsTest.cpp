@@ -35,6 +35,14 @@ int main() {
     for (UINT i=0;factory && factory->EnumAdapters1(i,&adapter)==S_OK;++i) { DXGI_ADAPTER_DESC1 d; adapter->GetDesc1(&d); if (d.VendorId==0x10de) { nvidia=adapter; break; } }
     ComPtr<ID3D11Device> device; ComPtr<ID3D11DeviceContext> context;
     if (FAILED(D3D11CreateDevice(nvidia.Get(),nvidia ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_WARP,nullptr,0,nullptr,0,D3D11_SDK_VERSION,&device,nullptr,&context))) return 1;
+    // The software renderer stands in for a card without Multi-View Rendering.
+    ComPtr<ID3D11Device> plain;
+    if (SUCCEEDED(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,0,nullptr,0,D3D11_SDK_VERSION,&plain,nullptr,nullptr)))
+        Test(!SharedDraws::Supported(plain.Get()),"no multi-view on the software renderer");
+    Test(!SharedDraws::Supported(nullptr),"no device, no multi-view");
+    // The adapter's startup check must agree with the card itself.
+    if (nvidia) Test(SharedDraws::SupportedByAnyCard()==SharedDraws::Supported(device.Get()),"startup check matches the card");
+    std::printf("multi-view on the test card: %d\n",SharedDraws::Supported(device.Get()));
     constexpr UINT W=512,H=512;
     ComPtr<ID3D11Texture2D> depth,read; ComPtr<ID3D11DepthStencilView> dsv;
     D3D11_TEXTURE2D_DESC td{W,H,1,1,DXGI_FORMAT_D32_FLOAT,{1,0},D3D11_USAGE_DEFAULT,D3D11_BIND_DEPTH_STENCIL,0,0};

@@ -649,7 +649,7 @@ def parse_options(argv=None):
                         help="VR, single-pass: skip drawing what the headset's lenses hide (saved, initially off)")
     parser.add_argument("--quad-views", action=argparse.BooleanOptionalAction, default=None,
                         help="VR, single-pass: draw a full-detail window where you look and a low-detail whole view; "
-                             "replaces eye-tracked VRS and foveated DLSS; any card, with multi-view rendering on NVIDIA GTX 16/RTX "
+                             "replaces eye-tracked VRS and foveated DLSS; NVIDIA GTX 16 or RTX only "
                              "(saved, initially off)")
     parser.add_argument("--quad-views-size", type=int, default=None,
                         help=f"Quad views: each view, {QUAD_MIN_SIZE}-{QUAD_MAX_SIZE} percent of each axis "

@@ -437,6 +437,32 @@ SharedDraws::SharedDraws():impl_(std::make_unique<Impl>()) {}
 SharedDraws::~SharedDraws()=default;
 bool SharedDraws::Nvidia() const noexcept { return impl_->nvidia; }
 
+namespace {
+using QueryInterfaceFn=void*(*)(unsigned);
+QueryInterfaceFn MultiViewQuery(ID3D11Device* device) {
+    const HMODULE library=LoadLibraryExW(L"nvapi64.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
+    const auto query=library ? reinterpret_cast<QueryInterfaceFn>(GetProcAddress(library,"nvapi_QueryInterface")) : nullptr;
+    if (!device || !query) return nullptr;
+    const auto initialise=reinterpret_cast<int(*)()>(query(0x0150e828));
+    const auto support=reinterpret_cast<int(*)(IUnknown*,MultiViewSupport*)>(query(0xb6e0a41c));
+    MultiViewSupport s{Version<MultiViewSupport>(1),0};
+    return initialise && support && query(0x0beaa0b2) && query(0x8285c8da) && initialise()==0 && support(device,&s)==0 && (s.bits&1) ? query : nullptr;
+}
+}
+bool SharedDraws::Supported(ID3D11Device* device) { return MultiViewQuery(device)!=nullptr; }
+bool SharedDraws::SupportedByAnyCard() {
+    ComPtr<IDXGIFactory1> factory;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return false;
+    ComPtr<IDXGIAdapter1> card;
+    for (UINT i=0;factory->EnumAdapters1(i,card.ReleaseAndGetAddressOf())==S_OK;++i) {
+        DXGI_ADAPTER_DESC1 d{};
+        if (FAILED(card->GetDesc1(&d)) || d.VendorId!=0x10de) continue;
+        ComPtr<ID3D11Device> device;
+        if (SUCCEEDED(D3D11CreateDevice(card.Get(),D3D_DRIVER_TYPE_UNKNOWN,nullptr,0,nullptr,0,D3D11_SDK_VERSION,&device,nullptr,nullptr)) &&
+            Supported(device.Get())) return true;
+    }
+    return false;
+}
 bool SharedDraws::Initialise(ID3D11Device* device,ID3D11DeviceContext* context,bool useNvidia) {
     auto& p=*impl_;
     if (!device || !context) return false;
@@ -445,15 +471,11 @@ bool SharedDraws::Initialise(ID3D11Device* device,ID3D11DeviceContext* context,b
     impl_=std::make_unique<Impl>();
     auto& n=*impl_; n.device=device; n.context=context;
     if (!useNvidia) return true;
-    const HMODULE library=LoadLibraryExW(L"nvapi64.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
-    const auto query=library ? reinterpret_cast<void*(*)(unsigned)>(GetProcAddress(library,"nvapi_QueryInterface")) : nullptr;
+    const auto query=MultiViewQuery(device);
     if (!query) return true;
-    const auto initialise=reinterpret_cast<int(*)()>(query(0x0150e828));
-    const auto support=reinterpret_cast<int(*)(IUnknown*,MultiViewSupport*)>(query(0xb6e0a41c));
     n.createVertexShader=reinterpret_cast<decltype(n.createVertexShader)>(query(0x0beaa0b2));
     n.setMultiView=reinterpret_cast<decltype(n.setMultiView)>(query(0x8285c8da));
-    MultiViewSupport s{Version<MultiViewSupport>(1),0};
-    n.nvidia=initialise && support && n.createVertexShader && n.setMultiView && initialise()==0 && support(device,&s)==0 && (s.bits&1);
+    n.nvidia=true;
     return true;
 }
 void SharedDraws::Remember(ID3D11VertexShader* shader,const void* bytecode,std::size_t size) noexcept {

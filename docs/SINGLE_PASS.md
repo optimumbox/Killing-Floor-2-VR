@@ -124,10 +124,15 @@ Multi-View Rendering: `PatchViewShader` rewrites KF2's vs_5_0 bytecode to output
 view-projection rows (slot 1, registers 0-3) and SV_Position. **Those outputs
 must be exact: multi-view mode without them hangs the GPU.** Draws it cannot
 serve (tessellation, a position that uses the eye position, a pixel shader that
-reads the view constants) and other GPUs repeat the Direct3D call per view.
+reads the view constants) repeat the Direct3D call per view.
+
+Quad views require Multi-View Rendering. Without it (another GPU, an older
+NVIDIA card, `-kf2vr-no-shared-draws`) they do not start and the VRS and
+foveated DLSS settings apply; if it stops during play, ordinary rendering
+returns for the session (`QuadViews need` / `QuadViews failed` in native.log).
 
 The colour pass tests against this depth, so both must compute identical
 positions. KF2 moves object transforms to each view's origin before the shader;
 with four views every view therefore uses the left eye's origin
 (`ReuseViewOrigin`, KF2's own `PreViewTranslation` variable). Steam build only;
-`-kf2vr-no-shared-draws` turns it off. native.log: `SharedDraws frames=`.
+`-kf2vr-no-shared-draws` turns it, and so quad views, off. native.log: `SharedDraws frames=`.

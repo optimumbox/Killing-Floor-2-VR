@@ -4398,6 +4398,7 @@ struct SharedPrePass {
     std::vector<std::uint32_t> all, eyes, rest[4]; // Seen by all four; by both whole-eye views only; own.
     bool any[2]{}, anyRest[4]{};
     std::int32_t bits=0;
+    unsigned missed=0; // Frames in a row whose views could not share draws.
     std::uint64_t frames=0, meshes[2]{}, own[4]{};
 } prePass;
 bool ReadViewConstants(void* rhi,std::size_t table,int slot,void* out,std::size_t bytes) {
@@ -4453,6 +4454,11 @@ std::uint32_t HookPrePass(void* renderer,std::uint32_t group,std::uint32_t clear
     std::memcpy(&views,static_cast<std::byte*>(renderer)+0x6c,sizeof(views)); std::memcpy(&count,static_cast<std::byte*>(renderer)+0x74,sizeof(count));
     prePass.armed=sharedDrawsEnabled && group==1 && view==~0u && count==4 && views && views==singlePassPairViews && OnRenderCommandThread();
     prePass.ready=prePass.armed && PreparePrePass(renderer);
+    // Quad views never run on without Multi-View Rendering: drawing every
+    // view separately costs more CPU time than the views save.
+    if (prePass.ready && !sharedDraws.Nvidia()) QuadFail("no NVIDIA Multi-View Rendering on the game's device");
+    if (prePass.armed) prePass.missed=prePass.ready ? 0 : prePass.missed+1;
+    if (prePass.missed>=90) QuadFail("the views could not share draws: "+sharedDraws.LastRejection());
     const auto result=originalPrePass(renderer,group,clear,view);
     if (prePass.armed) {
         const auto frame=++prePass.frames; const auto& c=sharedDraws.Counts();
@@ -4494,6 +4500,7 @@ std::uint32_t DrawStaticList(StaticListFn original,void* list,void* view,void* v
             drawn|=draw(set ? prePass.eyes : prePass.all);
             if (sharedDrawsEnabled) Log("SharedDraws failed: %s; every view draws its own from here",sharedDraws.LastRejection().c_str());
             sharedDrawsEnabled=false;
+            QuadFail("shared draws stopped: "+sharedDraws.LastRejection());
         }
     }
     if (prePass.anyRest[index]) drawn|=draw(prePass.rest[index]);
@@ -4755,8 +4762,11 @@ bool InstallHooks(HINSTANCE module) {
                 reinterpret_cast<void*>(&HookBeginOcclusionTests),reinterpret_cast<void**>(&originalBeginOcclusionTests)});
             rightCulling=wcsstr(GetCommandLineW(),L"-kf2vr-sp-no-right-culling")==nullptr &&
                 wcsstr(GetCommandLineW(),L"-kf2vr-sp-separate-state")==nullptr && wcsstr(GetCommandLineW(),L"-kf2vr-sp-right-occlusion")==nullptr;
-            const bool shareDraws=quadRequested && adapter::build::selected==adapter::build::Store::Steam &&
-                wcsstr(GetCommandLineW(),L"-kf2vr-no-shared-draws")==nullptr;
+            if (quadRequested && (wcsstr(GetCommandLineW(),L"-kf2vr-no-shared-draws") || !adapter::SharedDraws::SupportedByAnyCard())) { // device here is the software renderer.
+                Log("QuadViews need NVIDIA Multi-View Rendering (GTX 16 or RTX); off, ordinary rendering");
+                quadRequested=false;
+            }
+            const bool shareDraws=quadRequested && adapter::build::selected==adapter::build::Store::Steam;
             sharedDrawsEnabled=shareDraws;
             if (shareDraws) {
                 hooks.push_back({reinterpret_cast<void*>(gameBase+0x913350),

@@ -43,6 +43,11 @@ public:
     // useNvidia=false (or another GPU): every draw is repeated per view.
     bool Initialise(ID3D11Device* device,ID3D11DeviceContext* context,bool useNvidia=true);
     bool Nvidia() const noexcept;
+    // Whether this device's card and driver have Multi-View Rendering.
+    static bool Supported(ID3D11Device* device);
+    // Whether any graphics card in this PC does, before the game's device
+    // exists. The game may still use another card: check Nvidia() then.
+    static bool SupportedByAnyCard();
     // At creation, any thread: keeps the bytecode on the shader object.
     static void Remember(ID3D11VertexShader* shader,const void* bytecode,std::size_t size) noexcept;
     static void Remember(ID3D11PixelShader* shader,const void* bytecode,std::size_t size) noexcept;
