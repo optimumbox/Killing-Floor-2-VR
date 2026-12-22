@@ -641,7 +641,7 @@ def parse_options(argv=None):
     parser.add_argument("--eye-tracked-vrs-outside", choices=tuple(VRS_OUTSIDE_LABELS), default=None,
                         help="VRS: detail outside the circle (saved, initially quarter)")
     parser.add_argument("--foveated-dlss", action=argparse.BooleanOptionalAction, default=None,
-                        help="VR: DLSS only around where you look, a cheap upscale elsewhere (saved, initially off)")
+                        help="VR, NVIDIA RTX: DLSS only around where you look, a cheap upscale elsewhere (saved, initially off)")
     parser.add_argument("--foveated-dlss-crop", type=int, default=None,
                         help=f"Foveated DLSS: the crop, {FOVEA_MIN_CROP}-{FOVEA_MAX_CROP} percent of each axis "
                              f"(saved, initially {FOVEA_DEFAULT_CROP})")
@@ -649,7 +649,8 @@ def parse_options(argv=None):
                         help="VR, single-pass: skip drawing what the headset's lenses hide (saved, initially off)")
     parser.add_argument("--quad-views", action=argparse.BooleanOptionalAction, default=None,
                         help="VR, single-pass: draw a full-detail window where you look and a low-detail whole view; "
-                             "replaces eye-tracked VRS and foveated DLSS (saved, initially off)")
+                             "replaces eye-tracked VRS and foveated DLSS; any card, with multi-view rendering on NVIDIA GTX 16/RTX "
+                             "(saved, initially off)")
     parser.add_argument("--quad-views-size", type=int, default=None,
                         help=f"Quad views: each view, {QUAD_MIN_SIZE}-{QUAD_MAX_SIZE} percent of each axis "
                              f"(saved, initially {QUAD_DEFAULT_SIZE})")

@@ -185,6 +185,11 @@ def contextual_arguments(arguments, saved, context):
     return result
 
 
+GPU_NOTE = ("NVIDIA only: DLSS and foveated DLSS (RTX cards), eye-tracked VRS (GTX 16 or RTX cards). "
+            "Quad views runs on any card, but its CPU-saving multi-view rendering (MVR) needs an NVIDIA "
+            "GTX 16 or RTX card. Quad views replaces VRS and foveated DLSS while it is on.")
+
+
 class Launcher(tk.Tk):
     def bring_to_front(self):
         try:
@@ -464,11 +469,17 @@ class Launcher(tk.Tk):
         fields[label] = (box, labels)
 
     def dlss_controls(self, grid, fields):
+        # Which cards run what: DLSS needs RTX, VRS and quad views' shared
+        # drawing need Turing (GTX 16 or RTX); quad views alone runs anywhere.
         from workshop_loadout import (VRS_MIN_DEGREES, VRS_MAX_DEGREES, VRS_DEFAULT_DEGREES, VRS_OUTSIDE_LABELS,
                                       FOVEA_MIN_CROP, FOVEA_MAX_CROP, FOVEA_DEFAULT_CROP,
                                       QUAD_MIN_SIZE, QUAD_MAX_SIZE, QUAD_DEFAULT_SIZE)
+        row = len(fields)
+        self.label(grid, GPU_NOTE, "small", AMBER, wraplength=self.px(560)).grid(
+            row=row, column=0, columnspan=2, sticky="w", pady=self.px(3))
+        fields["Graphics card note"] = (None, {})
         # DLSS mode and sharpening, shared by Play solo, Host and Join.
-        self.combo(grid, fields, "DLSS", {"off": "Off", "dlaa": "DLAA (full resolution)", "quality": "Quality",
+        self.combo(grid, fields, "DLSS", {"off": "Off (any card)", "dlaa": "DLAA (full resolution)", "quality": "Quality",
                                           "balanced": "Balanced", "performance": "Performance",
                                           "ultraperformance": "Ultra Performance"},
                    getattr(self.saved, "dlss", None) or "off")
@@ -489,7 +500,7 @@ class Launcher(tk.Tk):
         fields["DLSS sharpness"] = (None, {})
         row = len(fields)
         self.foveated_dlss = tk.BooleanVar(value=getattr(self.saved, "foveated_dlss", False) is True)
-        ttk.Checkbutton(grid, text="Foveated DLSS (experimental): DLSS only where you look, cheaper elsewhere",
+        ttk.Checkbutton(grid, text="Foveated DLSS (NVIDIA RTX only, experimental): DLSS only where you look",
                         variable=self.foveated_dlss).grid(row=row, column=1, sticky="w", pady=self.px(3))
         fields["Foveated DLSS"] = (None, {})
         row = len(fields)
@@ -519,7 +530,7 @@ class Launcher(tk.Tk):
         fields["Blood lens"] = (None, {})
         row = len(fields)
         self.eye_tracked_vrs = tk.BooleanVar(value=getattr(self.saved, "eye_tracked_vrs", False) is True)
-        ttk.Checkbutton(grid, text="Eye-tracked VRS (experimental): full detail where you look; single-pass, NVIDIA",
+        ttk.Checkbutton(grid, text="Eye-tracked VRS (NVIDIA only, experimental): full detail where you look; needs single-pass",
                         variable=self.eye_tracked_vrs).grid(row=row, column=1, sticky="w", pady=self.px(3))
         fields["Eye-tracked VRS"] = (None, {})
         row = len(fields)
@@ -541,12 +552,12 @@ class Launcher(tk.Tk):
                    getattr(self.saved, "eye_tracked_vrs_outside", None) or "quarter")
         row = len(fields)
         self.eye_mask = tk.BooleanVar(value=getattr(self.saved, "eye_mask", False) is True)
-        ttk.Checkbutton(grid, text="Eye mask (experimental): skip what the lenses hide; single-pass",
+        ttk.Checkbutton(grid, text="Eye mask (any card, experimental): skip what the lenses hide; needs single-pass",
                         variable=self.eye_mask).grid(row=row, column=1, sticky="w", pady=self.px(3))
         fields["Eye mask"] = (None, {})
         row = len(fields)
         self.quad_views = tk.BooleanVar(value=getattr(self.saved, "quad_views", False) is True)
-        ttk.Checkbutton(grid, text="Quad views (experimental): full detail only where you look; replaces VRS and foveated DLSS",
+        ttk.Checkbutton(grid, text="Quad views (fastest on NVIDIA, experimental): full detail only where you look; needs single-pass",
                         variable=self.quad_views).grid(row=row, column=1, sticky="w", pady=self.px(3))
         fields["Quad views"] = (None, {})
         row = len(fields)
