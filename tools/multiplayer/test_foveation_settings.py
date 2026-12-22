@@ -30,6 +30,14 @@ class FoveationSettingsTest(unittest.TestCase):
                          (values["foveated_dlss"], values["foveated_dlss_crop"], values["eye_mask"]))
         self.assertEqual(40, loadout._vrs_values(SimpleNamespace(foveated_dlss_crop=40))["foveated_dlss_crop"])
 
+    def test_quad_views(self):
+        env = friends.role_environment({}, self.driver(quad_views=True, quad_views_size=40))
+        self.assertEqual(("1", "40"), (env["KF2VR_QUAD_VIEWS"], env["KF2VR_QUAD_VIEWS_SIZE"]))
+        env = friends.role_environment({"KF2VR_QUAD_VIEWS": "1"}, self.driver())
+        self.assertNotIn("KF2VR_QUAD_VIEWS", env)
+        values = loadout._vrs_values(SimpleNamespace(quad_views=True, quad_views_size=20))
+        self.assertEqual((True, loadout.QUAD_DEFAULT_SIZE), (values["quad_views"], values["quad_views_size"]))
+
 
 if __name__ == "__main__":
     unittest.main()

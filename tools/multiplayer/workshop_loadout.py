@@ -108,6 +108,9 @@ VRS_OUTSIDE_LABELS = {"half": "Half detail", "quarter": "Quarter detail", "eight
 # Foveated DLSS: DLSS rebuilds only a crop around the gaze, this percent of
 # each axis of the eye; the rest is a cheap upscale.
 FOVEA_MIN_CROP, FOVEA_MAX_CROP, FOVEA_DEFAULT_CROP = 30, 90, 50
+# Quad views: a full-detail window around the gaze and a low-detail whole view,
+# each this percent of each axis of the eye.
+QUAD_MIN_SIZE, QUAD_MAX_SIZE, QUAD_DEFAULT_SIZE = 35, 70, 50
 
 
 def vrs_rings(degrees, outside):
@@ -129,11 +132,17 @@ def _vrs_values(args):
             "eye_tracked_vrs_outside": outside if outside in VRS_OUTSIDE_LABELS else "quarter",
             "foveated_dlss": getattr(args, "foveated_dlss", False) is True,
             "foveated_dlss_crop": _fovea_crop(getattr(args, "foveated_dlss_crop", None)),
-            "eye_mask": getattr(args, "eye_mask", False) is True}
+            "eye_mask": getattr(args, "eye_mask", False) is True,
+            "quad_views": getattr(args, "quad_views", False) is True,
+            "quad_views_size": _quad_size(getattr(args, "quad_views_size", None))}
 
 
 def _fovea_crop(value):
     return value if type(value) is int and FOVEA_MIN_CROP <= value <= FOVEA_MAX_CROP else FOVEA_DEFAULT_CROP
+
+
+def _quad_size(value):
+    return value if type(value) is int and QUAD_MIN_SIZE <= value <= QUAD_MAX_SIZE else QUAD_DEFAULT_SIZE
 
 
 def _read_preferences(path, *, strict=False):
@@ -223,11 +232,13 @@ def load_preferences(args):
     if getattr(args, "eye_tracked_vrs_outside", None) is None:
         value = saved.get("eye_tracked_vrs_outside", "quarter")
         args.eye_tracked_vrs_outside = value if value in VRS_OUTSIDE_LABELS else "quarter"
-    for key in ("foveated_dlss", "eye_mask"):
+    for key in ("foveated_dlss", "eye_mask", "quad_views"):
         if getattr(args, key, None) is None:
             setattr(args, key, saved.get(key, False) is True)
     if getattr(args, "foveated_dlss_crop", None) is None:
         args.foveated_dlss_crop = _fovea_crop(saved.get("foveated_dlss_crop", FOVEA_DEFAULT_CROP))
+    if getattr(args, "quad_views_size", None) is None:
+        args.quad_views_size = _quad_size(saved.get("quad_views_size", QUAD_DEFAULT_SIZE))
     if getattr(args, "hide_bile_lens", None) is None:
         args.hide_bile_lens = saved.get("hide_bile_lens", True) is not False
     if getattr(args, "hide_blood_lens", None) is None:

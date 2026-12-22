@@ -98,6 +98,7 @@ void EyeMask::Publish(const fov::Eye (&eyes)[2], const std::vector<float> (&mesh
         for (int e=0;e<2;++e) {
             const auto built=eyemask::Build(eyes[e].field,meshes[e],cornerPercent_);
             share_[e]=built.share; meshUsed_[e]=built.meshUsed; circle_[e]=built.circle;
+            if (e==0) why_.clear();
             if (!built.why.empty()) why_=built.why;
             for (const auto& r:built.rects) {
                 float x0=0,y0=0,x1=0,y1=0;

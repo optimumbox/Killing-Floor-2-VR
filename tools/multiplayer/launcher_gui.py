@@ -465,7 +465,8 @@ class Launcher(tk.Tk):
 
     def dlss_controls(self, grid, fields):
         from workshop_loadout import (VRS_MIN_DEGREES, VRS_MAX_DEGREES, VRS_DEFAULT_DEGREES, VRS_OUTSIDE_LABELS,
-                                      FOVEA_MIN_CROP, FOVEA_MAX_CROP, FOVEA_DEFAULT_CROP)
+                                      FOVEA_MIN_CROP, FOVEA_MAX_CROP, FOVEA_DEFAULT_CROP,
+                                      QUAD_MIN_SIZE, QUAD_MAX_SIZE, QUAD_DEFAULT_SIZE)
         # DLSS mode and sharpening, shared by Play solo, Host and Join.
         self.combo(grid, fields, "DLSS", {"off": "Off", "dlaa": "DLAA (full resolution)", "quality": "Quality",
                                           "balanced": "Balanced", "performance": "Performance",
@@ -543,6 +544,26 @@ class Launcher(tk.Tk):
         ttk.Checkbutton(grid, text="Eye mask (experimental): skip what the lenses hide; single-pass",
                         variable=self.eye_mask).grid(row=row, column=1, sticky="w", pady=self.px(3))
         fields["Eye mask"] = (None, {})
+        row = len(fields)
+        self.quad_views = tk.BooleanVar(value=getattr(self.saved, "quad_views", False) is True)
+        ttk.Checkbutton(grid, text="Quad views (experimental): full detail only where you look; replaces VRS and foveated DLSS",
+                        variable=self.quad_views).grid(row=row, column=1, sticky="w", pady=self.px(3))
+        fields["Quad views"] = (None, {})
+        row = len(fields)
+        self.label(grid, "QUAD VIEWS SIZE", "label", DIM).grid(row=row, column=0, sticky="w", pady=self.px(3))
+        quad = tk.Frame(grid, bg=INK)
+        quad.grid(row=row, column=1, sticky="w", pady=self.px(3))
+        self.quad_size = tk.IntVar(value=int(getattr(self.saved, "quad_views_size", None) or QUAD_DEFAULT_SIZE))
+        quad_shown = self.label(quad, "", "body")
+        def show_quad(value=None):
+            amount = int(round(float(value if value is not None else self.quad_size.get())))
+            self.quad_size.set(amount)
+            quad_shown.config(text=f"{amount}% of each side ({round(amount * amount / 50)}% of the pixels)")
+        ttk.Scale(quad, from_=QUAD_MIN_SIZE, to=QUAD_MAX_SIZE, orient="horizontal", length=self.px(240),
+                  variable=self.quad_size, command=show_quad).pack(side="left")
+        quad_shown.pack(side="left", padx=(self.px(10), 0))
+        show_quad()
+        fields["Quad views size"] = (None, {})
 
     def dlss_arguments(self, fields):
         return ["--dlss", self.pick(fields, "DLSS"), "--dlss-sharpness", str(int(self.dlss_sharpness.get())),
@@ -553,7 +574,9 @@ class Launcher(tk.Tk):
                 "--eye-tracked-vrs-outside", self.pick(fields, "VRS outside the circle"),
                 "--foveated-dlss" if self.foveated_dlss.get() else "--no-foveated-dlss",
                 "--foveated-dlss-crop", str(int(self.fovea_crop.get())),
-                "--eye-mask" if self.eye_mask.get() else "--no-eye-mask"]
+                "--eye-mask" if self.eye_mask.get() else "--no-eye-mask",
+                "--quad-views" if self.quad_views.get() else "--no-quad-views",
+                "--quad-views-size", str(int(self.quad_size.get()))]
 
     @staticmethod
     def pick(fields, label):

@@ -90,3 +90,19 @@ submission), `-kf2vr-sp-split-lighting`, `-kf2vr-sp-separate-state` (a second
 view state for the right eye), `-kf2vr-sp-left-occlusion`,
 `-kf2vr-sp-right-occlusion`, and `-kf2vr-eye-capture` (saves both raw eyes and
 the headset atlas as PNGs beside `native.log` every 10 seconds).
+
+## Quad views (experimental, off by default)
+
+`KF2VR_QUAD_VIEWS=1` (launcher: Quad views) submits two single-pass pairs per
+frame at the same size, `KF2VR_QUAD_VIEWS_SIZE` percent of each axis (35-70).
+The inner pair comes first: a window of each eye around the smoothed gaze, at
+full density, with a view state of its own so its occlusion queries and
+history never mix with the player's. Its images are kept, then the ordinary
+pair draws the whole field at low density. `QuadViews.cpp` blends both into the
+headset atlas; DLSS keeps four histories. VRS and foveated DLSS are off, and the
+eye mask applies to the outer pair only. A failure returns to ordinary
+rendering for the session (`QuadViews failed` in native.log).
+
+Costs: visibility, draw calls and shadow maps run twice. Anything the game
+computes per picture (exposure, bloom, vignette) is computed per view, and 2D
+drawn after the scene reaches the outer views only.

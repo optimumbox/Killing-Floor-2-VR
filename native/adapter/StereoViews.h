@@ -32,6 +32,9 @@ bool IsValidWorldViewOffset(const Vec3& offset) noexcept;
 // Game thread only: a second persistent FSceneViewState for the right eye of
 // a single-pass pair, allocated once like the player's own (never freed).
 void* AllocateRightEyeViewState(std::uintptr_t baseAddress);
+// Game thread only: one more persistent view state on each call (quad views'
+// inner pair). The caller keeps it; never freed.
+void* AllocateViewState(std::uintptr_t baseAddress);
 
 // Pure calculation, exposed for offline validation. Matrices use UE3's
 // row-vector camera convention (+X right, +Y up, +Z forward). Native depth
@@ -81,6 +84,9 @@ public:
     // persistent view state (occlusion history, per-frame lists, exposure),
     // instead of sharing the stock one with the left eye.
     void SetSeparateRightState(bool enabled) noexcept { separateRightState_=enabled; }
+    // Quad views: the next pairs' views use this state instead of the player's
+    // (its own occlusion history); null returns to the player's.
+    void SetPairState(void* state) noexcept { pairState_=state; }
 
 private:
     HeadInTracking initialHead_{};
@@ -95,6 +101,7 @@ private:
     bool lastPairValid_=false;
     bool splitSubmit_=false;
     bool separateRightState_=false;
+    void* pairState_=nullptr;
     EyeSubmitCallback beforeEye_=nullptr, afterEye_=nullptr;
 };
 

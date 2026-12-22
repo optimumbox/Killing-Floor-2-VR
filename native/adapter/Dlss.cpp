@@ -324,7 +324,7 @@ struct DlssUpscaler::Impl {
         foveation::CropState crop{};
         bool cropUsed=false, wholeUsed=false;
     };
-    std::array<Eye,2> eyes;
+    std::array<Eye,4> eyes; // 0,1: the eyes; 2,3: quad views' inner views.
 
     bool Initialise(ID3D11Device* suppliedDevice, ID3D11DeviceContext* supplied, DlssMode mode, std::string& error) {
         if (ngxReady) {
@@ -582,7 +582,7 @@ bool DlssUpscaler::Evaluate(ID3D11Device* device, ID3D11DeviceContext* context, 
                             const DlssEyeInput& input, std::string& error) {
     error.clear();
     if (!Active()) { error="DLSS inactive"; return false; }
-    if (eye>1 || !device || !context || !color || !depth || !output || !input.valid) { error="DLSS input missing"; return false; }
+    if (eye>3 || !device || !context || !color || !depth || !output || !input.valid) { error="DLSS input missing"; return false; }
     auto& p=*impl_;
     if (!p.Initialise(device,context,mode_,error)) { Fail(error); return false; }
     D3D11_TEXTURE2D_DESC cd{},dd{},od{};

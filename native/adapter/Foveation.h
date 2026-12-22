@@ -271,6 +271,13 @@ inline CropPlace PlaceCrop(CropState& st, unsigned iw, unsigned ih, unsigned cw,
     st.has=true; st.ox=p.ox; st.oy=p.oy;
     return p;
 }
+// The field of a window of the eye's picture (pixels, y down) of outW x outH:
+// a view drawn with it shows exactly the window's part of the whole view.
+inline EyeField WindowField(const EyeField& f, int x, int y, unsigned width, unsigned height, unsigned outW, unsigned outH) noexcept {
+    const float perX=(f.tanRight-f.tanLeft)/static_cast<float>(outW), perY=(f.tanUp-f.tanDown)/static_cast<float>(outH);
+    return {f.tanLeft+perX*static_cast<float>(x), f.tanLeft+perX*static_cast<float>(x+static_cast<int>(width)),
+            f.tanUp-perY*static_cast<float>(y), f.tanUp-perY*static_cast<float>(y+static_cast<int>(height))};
+}
 // How much of the DLSS crop an output pixel centre takes: 1 inside, 0 outside,
 // a linear band of feather pixels inside its edge; no band where the crop
 // meets the eye's own edge. The compose shader is this, line for line.

@@ -67,6 +67,7 @@
 #include "RPGBackBlast.h"
 #include "GazeVrs.h"
 #include "EyeMask.h"
+#include "QuadViews.h"
 #include "ProjectileToss.h"
 #include "MenuPointerInput.h"
 #include "MenuNativeLayout.h"
@@ -176,6 +177,33 @@ adapter::foveation::Policy gazePolicy;
 adapter::foveation::PolicyConfig gazePolicyConfig;
 float dlssGazePixel[2][2]{};
 bool dlssGazeValid=false;
+// KF2VR_QUAD_VIEWS=1 (single-pass only): a second pair per frame for a window
+// around the gaze, KF2VR_QUAD_VIEWS_SIZE percent of each axis at full density;
+// the ordinary pair draws the whole field at the same pixel size. A failure
+// returns to ordinary rendering for the session.
+struct QuadFrame {
+    bool active=false;           // This frame's outer pair is drawn at the quad size.
+    bool inner=false;            // Its inner pair was submitted.
+    adapter::QuadWindow window[2]{};
+    unsigned outputWidth=0, outputHeight=0;
+};
+bool quadRequested=false, quadEnabled=false;
+unsigned quadPercent=50;
+float quadFeather=.2f;
+std::atomic<bool> quadFailed{false};
+QuadFrame quadFrame;                              // Game thread.
+adapter::foveation::CropState quadPlace[2];       // Game thread.
+std::atomic<void*> quadState{nullptr}, quadLateState{nullptr};
+bool quadInnerPass=false;                         // Render thread, in command order.
+adapter::QuadViews quadViews;                     // Render thread.
+std::atomic<std::uint64_t> quadInnerPairs{0}, quadComposed{0}, quadOuterOnly{0};
+bool QuadActive() { return quadEnabled && !quadFailed.load(std::memory_order_acquire); }
+void QuadFail(const std::string& why);
+// One eye's size in the headset image, and the size of each quad view of it.
+unsigned EyeOutputWidth(); unsigned EyeOutputHeight();
+unsigned ViewOutput(unsigned eyeOutput) {
+    return QuadActive() ? adapter::foveation::CropSize(eyeOutput,static_cast<float>(quadPercent)/100.f,16) : eyeOutput;
+}
 void SplitBeforeEye(unsigned eye);
 void SplitAfterEye(unsigned eye);
 // KF2VR_HIDE_BILE_LENS=1: skip the Bloat bile camera-lens particles, a
@@ -307,6 +335,8 @@ struct DemoRuntime {
     ComPtr<ID3D11ShaderResourceView> eyeAtlasView;
 };
 DemoRuntime* demo=nullptr;
+unsigned EyeOutputWidth() { return adapter::ScaledEyeExtent(demo->backend.RecommendedWidth(),eyeRenderPercent); }
+unsigned EyeOutputHeight() { return adapter::ScaledEyeExtent(demo->backend.RecommendedHeight(),eyeRenderPercent); }
 void UpdateSession(void* session);
 void* MenuOwner() { return demo ? (demo->session ? demo->session : demo->handsBridge) : nullptr; }
 // Gameplay hooks act once XR is claimed, on the world's game thread. Present and
@@ -401,6 +431,9 @@ void TraceSelectorTarget(ID3D11DeviceContext* context,ID3D11RenderTargetView* vi
         phase,count,resource.Get(),target.Format,corrected,rt.BlendEnable,rt.RenderTargetWriteMask,
         rt.SrcBlend,rt.DestBlend,rt.BlendOp,rt.SrcBlendAlpha,rt.DestBlendAlpha,rt.BlendOpAlpha,
         source.Get(),src.Width,src.Height,src.MipLevels);
+}
+void QuadFail(const std::string& why) {
+    if (!quadFailed.exchange(true,std::memory_order_acq_rel)) Log("QuadViews failed: %s; ordinary rendering from here",why.c_str());
 }
 using ClearDepth=void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*,ID3D11DepthStencilView*,UINT,FLOAT,UINT8);
 ClearDepth originalClearDepth=nullptr;
@@ -1371,8 +1404,8 @@ void HookPhysicalStart(void* object,void* stack,void* result) {
 void EnsureEyeResolution() {
     auto* viewport=lastLocalViewport;
     if (!Readable(viewport,0xbc)) return;
-    unsigned width=adapter::ScaledEyeExtent(demo->backend.RecommendedWidth(),eyeRenderPercent);
-    unsigned height=adapter::ScaledEyeExtent(demo->backend.RecommendedHeight(),eyeRenderPercent);
+    unsigned width=ViewOutput(EyeOutputWidth());
+    unsigned height=ViewOutput(EyeOutputHeight());
     // DLSS renders each eye at its mode's input size; the output keeps the
     // render-scale size. A failed DLSS returns here to ordinary sizing.
     if (dlss.Active()) {
@@ -2205,6 +2238,7 @@ bool BeginDemoFrame(xr::FrameState& frame) {
     if (benchmarkFile) FreezeBenchmarkView(frame);
     return true;
 }
+void SubmitQuadInner(void* canvas,void* family,const adapter::AppliedHeadAim& applied);
 void HookSubmit(void* canvas,void* family) {
     adapter::timing::Scope timing(adapter::timing::SceneSetup);
     // The scene's own depth clears run wherever its draw executes; bracket them
@@ -2343,7 +2377,7 @@ void HookSubmit(void* canvas,void* family) {
                     // DLSS: both eyes of a pair share one jitter phase.
                     if (dlss.Active()) {
                         if (demo->eyePass!=1) {
-                            const unsigned output=adapter::ScaledEyeExtent(demo->backend.RecommendedWidth(),eyeRenderPercent);
+                            const unsigned output=ViewOutput(EyeOutputWidth());
                             dlssJitter=adapter::DlssJitterForPhase(++dlssPhase,
                                 singlePass ? demo->width.load()/2 : demo->width.load(),output);
                         }
@@ -2358,7 +2392,11 @@ void HookSubmit(void* canvas,void* family) {
                     }
                     if (singlePass && singlePassOcclusion && !rightEyeLateState.load(std::memory_order_relaxed))
                         rightEyeLateState.store(adapter::AllocateRightEyeViewState(gameBase),std::memory_order_release);
+                    quadFrame={};
+                    if (QuadActive() && aimReady && demo->frame.shouldRender && demo->frame.viewsValid)
+                        SubmitQuadInner(canvas,family,applied);
                     if (aimReady && demo->frame.shouldRender && demo->frame.viewsValid &&
+                        demo->pending && generation==demo->resizeGeneration &&
                         demo->stereo.SubmitStereoPair(family,demo->frame,SubmitEye,canvas,gameBase,error,&applied,
                             demo->renderWorldViewOffset)) {
                         // Resize can be reentrant inside engine submission. It
@@ -2386,6 +2424,26 @@ void HookSubmit(void* canvas,void* family) {
     }
     finalizePresentation();
     originalSubmit(canvas,family);
+}
+// The headset atlas both eyes' finished images are copied into.
+bool EnsureEyeAtlas(const D3D11_TEXTURE2D_DESC& sourceDesc,unsigned eyeWidth,unsigned eyeHeight,DXGI_FORMAT storageFormat,DXGI_FORMAT viewFormat) {
+    D3D11_TEXTURE2D_DESC atlasDesc{};
+    if (demo->eyeAtlas) demo->eyeAtlas->GetDesc(&atlasDesc);
+    if (demo->eyeAtlas && demo->eyeAtlasView && atlasDesc.Width==eyeWidth*2 && atlasDesc.Height==eyeHeight && atlasDesc.Format==storageFormat)
+        return true;
+    atlasDesc=sourceDesc; atlasDesc.Width=eyeWidth*2; atlasDesc.Height=eyeHeight; atlasDesc.MipLevels=1; atlasDesc.ArraySize=1;
+    atlasDesc.Format=storageFormat; atlasDesc.SampleDesc={1,0};
+    atlasDesc.Usage=D3D11_USAGE_DEFAULT; atlasDesc.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+    atlasDesc.CPUAccessFlags=0; atlasDesc.MiscFlags=0;
+    ComPtr<ID3D11Texture2D> atlas;
+    ComPtr<ID3D11ShaderResourceView> view;
+    if (FAILED(demo->backend.Device()->CreateTexture2D(&atlasDesc,nullptr,&atlas))) return false;
+    D3D11_SHADER_RESOURCE_VIEW_DESC srv{};
+    srv.Format=viewFormat; srv.ViewDimension=D3D11_SRV_DIMENSION_TEXTURE2D; srv.Texture2D.MipLevels=1;
+    if (FAILED(demo->backend.Device()->CreateShaderResourceView(atlas.Get(),&srv,&view))) return false;
+    demo->eyeAtlasView=view;
+    demo->eyeAtlas=atlas;
+    return true;
 }
 bool SnapshotEye(unsigned eye,const adapter::DlssEyeInput& dlssInput={},unsigned dlssWidth=0,unsigned dlssHeight=0,
                  unsigned sourceX=0,unsigned sourceWidth=0,ID3D11Texture2D* eyeDepth=nullptr) {
@@ -2426,22 +2484,7 @@ bool SnapshotEye(unsigned eye,const adapter::DlssEyeInput& dlssInput={},unsigned
     if (dlssInput.valid && dlss.Active() && !depth && Interesting(++dlssSkips))
         Log("DLSS skipped=%llu: scene depth target not observed",static_cast<unsigned long long>(dlssSkips));
     const unsigned eyeWidth=upscale ? dlssWidth : sourceWidth, eyeHeight=upscale ? dlssHeight : sourceDesc.Height;
-    D3D11_TEXTURE2D_DESC atlasDesc{};
-    if (demo->eyeAtlas) demo->eyeAtlas->GetDesc(&atlasDesc);
-    if (!demo->eyeAtlas || !demo->eyeAtlasView || atlasDesc.Width!=eyeWidth*2 || atlasDesc.Height!=eyeHeight || atlasDesc.Format!=storageFormat) {
-        atlasDesc=sourceDesc; atlasDesc.Width=eyeWidth*2; atlasDesc.Height=eyeHeight; atlasDesc.MipLevels=1; atlasDesc.ArraySize=1;
-        atlasDesc.Format=storageFormat; atlasDesc.SampleDesc={1,0};
-        atlasDesc.Usage=D3D11_USAGE_DEFAULT; atlasDesc.BindFlags=D3D11_BIND_SHADER_RESOURCE;
-        atlasDesc.CPUAccessFlags=0; atlasDesc.MiscFlags=0;
-        ComPtr<ID3D11Texture2D> atlas;
-        ComPtr<ID3D11ShaderResourceView> view;
-        if (FAILED(demo->backend.Device()->CreateTexture2D(&atlasDesc,nullptr,&atlas))) return false;
-        D3D11_SHADER_RESOURCE_VIEW_DESC srv{};
-        srv.Format=viewFormat; srv.ViewDimension=D3D11_SRV_DIMENSION_TEXTURE2D; srv.Texture2D.MipLevels=1;
-        if (FAILED(demo->backend.Device()->CreateShaderResourceView(atlas.Get(),&srv,&view))) return false;
-        demo->eyeAtlasView=view;
-        demo->eyeAtlas=atlas;
-    }
+    if (!EnsureEyeAtlas(sourceDesc,eyeWidth,eyeHeight,storageFormat,viewFormat)) return false;
     if (upscale) {
         auto& output=demo->render.dlssOutput[eye];
         D3D11_TEXTURE2D_DESC outputDesc{};
@@ -2522,6 +2565,154 @@ void SplitBeforeEye(unsigned eye) {
 void SplitAfterEye(unsigned eye) {
     if (dlss.Active()) renderQueue.Enqueue([eye] { CopyEyeDepth(eye); });
 }
+// Game thread: where each eye looks in its own tangents this frame, through
+// the blink policy: raw (held) and smoothed. Safe to ask twice in one frame.
+struct PairGaze { bool rawValid=false, smoothValid=false; adapter::foveation::EyeGaze raw[2]{}, smooth[2]{}; };
+adapter::foveation::EyeField FieldOf(const xr::FovRadians& a) {
+    return {std::tan(a.angleLeft),std::tan(a.angleRight),std::tan(a.angleUp),std::tan(a.angleDown)};
+}
+PairGaze UpdatePairGaze(const xr::FrameState& f) {
+    PairGaze out;
+    const bool posed=f.headPoseValid && f.eyeLeft.poseValid && f.eyeRight.poseValid;
+    adapter::foveation::EyeGaze sample{};
+    const bool sampled=f.gazeValid && posed &&
+        adapter::foveation::DirectionToTangents(f.gazeInHead.x,f.gazeInHead.y,f.gazeInHead.z,sample);
+    const auto policy=adapter::foveation::UpdatePolicy(gazePolicy,gazePolicyConfig,sampled,sample.tx,sample.ty,
+        static_cast<double>(GetTickCount64()));
+    const kf2vr::Quat eyeRot[2]{f.eyeLeft.pose.rot,f.eyeRight.pose.rot};
+    // A head-frame tangent point into one eye's own tangents.
+    const auto intoEye=[&](adapter::foveation::EyeGaze g, int e, adapter::foveation::EyeGaze& eye) {
+        const float n=1.f/std::sqrt(g.tx*g.tx+g.ty*g.ty+1.f);
+        const kf2vr::Vec3 inTracking=f.head.rot.Rotate(kf2vr::Vec3{g.tx*n,g.ty*n,-n});
+        const kf2vr::Vec3 d=eyeRot[e].Conjugate().Rotate(inTracking);
+        return adapter::foveation::DirectionToTangents(d.x,d.y,d.z,eye);
+    };
+    out.rawValid=posed && policy.rawValid && intoEye(policy.raw,0,out.raw[0]) && intoEye(policy.raw,1,out.raw[1]);
+    out.smoothValid=posed && policy.smoothValid && intoEye(policy.smooth,0,out.smooth[0]) && intoEye(policy.smooth,1,out.smooth[1]);
+    return out;
+}
+// Render thread: one finished view of a quad pair, from its half of the game's
+// target into its own texture (through DLSS when on).
+bool QuadStore(adapter::QuadViews::Layer layer,unsigned eye,const adapter::DlssEyeInput& input,unsigned viewWidth,unsigned viewHeight,
+               unsigned sourceX,unsigned sourceWidth) {
+    if (!demo->ready) return false;
+    auto* swapchain=demo->ownerSwapchain.load(std::memory_order_acquire);
+    ComPtr<ID3D11Texture2D> source;
+    if (!swapchain || FAILED(swapchain->GetBuffer(0,IID_PPV_ARGS(&source)))) return false;
+    D3D11_TEXTURE2D_DESC d{}; source->GetDesc(&d);
+    if (d.SampleDesc.Count!=1 || !sourceWidth || sourceX>d.Width || sourceWidth>d.Width-sourceX) return false;
+    DXGI_FORMAT unorm=DXGI_FORMAT_UNKNOWN;
+    switch (d.Format) {
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS: case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: unorm=DXGI_FORMAT_R8G8B8A8_UNORM; break;
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS: case DXGI_FORMAT_B8G8R8A8_UNORM: case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: unorm=DXGI_FORMAT_B8G8R8A8_UNORM; break;
+    default: QuadFail("the eye image format is not supported"); return false;
+    }
+    std::string error;
+    auto* depth=demo->render.sceneDepth.Get();
+    if (input.valid && dlss.Active() && depth) {
+        auto* target=quadViews.Target(demo->backend.Device(),layer,eye,viewWidth,viewHeight,unorm,error);
+        if (target && dlss.Evaluate(demo->backend.Device(),demo->backend.Context(),layer*2u+eye,source.Get(),depth,target,input,error)) {
+            quadViews.MarkReady(layer,eye);
+            return true;
+        }
+        if (Interesting(++dlssFailures)) Log("DLSS quad view evaluate failed=%llu active=%d: %s",
+            static_cast<unsigned long long>(dlssFailures),dlss.Active()?1:0,error.c_str());
+        error.clear();
+    }
+    auto* target=quadViews.Target(demo->backend.Device(),layer,eye,sourceWidth,d.Height,unorm,error);
+    if (!target) { QuadFail(error); return false; }
+    const D3D11_BOX box{sourceX,0,0,sourceX+sourceWidth,d.Height,1};
+    demo->backend.Context()->CopySubresourceRegion(target,0,0,0,0,source.Get(),0,&box);
+    quadViews.MarkReady(layer,eye);
+    return true;
+}
+// Render thread: the eye's two views blended into its half of the headset atlas.
+bool QuadFinish(unsigned eye,const QuadFrame& frame) {
+    if (!demo->ready) return false;
+    std::string error;
+    auto* image=quadViews.Compose(demo->backend.Device(),demo->backend.Context(),eye,
+        frame.inner ? frame.window[eye] : adapter::QuadWindow{},frame.outputWidth,frame.outputHeight,
+        quadFeather,error);
+    if (!image) { QuadFail(error); return false; }
+    D3D11_TEXTURE2D_DESC d{}; image->GetDesc(&d);
+    const bool rgba=d.Format==DXGI_FORMAT_R8G8B8A8_UNORM;
+    if (!EnsureEyeAtlas(d,frame.outputWidth,frame.outputHeight,rgba ? DXGI_FORMAT_R8G8B8A8_TYPELESS : DXGI_FORMAT_B8G8R8A8_TYPELESS,
+            rgba ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_B8G8R8A8_UNORM_SRGB)) { QuadFail("the headset atlas could not be made"); return false; }
+    demo->backend.Context()->CopySubresourceRegion(demo->eyeAtlas.Get(),0,eye*frame.outputWidth,0,0,image,0,nullptr);
+    if (eye==1) (frame.inner ? quadComposed : quadOuterOnly).fetch_add(1);
+    return SUCCEEDED(demo->backend.Device()->GetDeviceRemovedReason());
+}
+// Game thread: the DLSS inputs of the pair just submitted.
+std::array<adapter::DlssEyeInput,2> PairDlssInputs() {
+    std::array<adapter::DlssEyeInput,2> inputs{};
+    const auto& atlas=demo->stereo.LastAtlas();
+    const unsigned eyeWidth=atlas.left.width;
+    if (dlss.Active() && demo->stereo.LastPairValid() && atlas.left.x==0 && atlas.left.y==0 && eyeWidth &&
+        atlas.right.x==eyeWidth && atlas.right.y==0 && atlas.right.width==eyeWidth && atlas.left.height) {
+        for (unsigned eye=0;eye<2;++eye) {
+            auto& input=inputs[eye];
+            input.view=demo->stereo.LastPair()[eye].view;
+            input.projection=demo->stereo.LastPair()[eye].projection;
+            input.jitter=dlssJitter;
+            input.renderX=eye*eyeWidth; input.renderWidth=eyeWidth; input.renderHeight=atlas.left.height;
+            input.valid=true;
+        }
+    }
+    return inputs;
+}
+// Game thread, before the ordinary (outer) pair: place each eye's window on
+// its gaze, submit the inner pair and keep its two images. It uses a view
+// state of its own, so its occlusion queries never meet the outer pair's.
+void SubmitQuadInner(void* canvas,void* family,const adapter::AppliedHeadAim& applied) {
+    quadFrame.outputWidth=EyeOutputWidth(); quadFrame.outputHeight=EyeOutputHeight();
+    const unsigned viewWidth=ViewOutput(quadFrame.outputWidth), viewHeight=ViewOutput(quadFrame.outputHeight);
+    unsigned renderWidth=viewWidth, renderHeight=viewHeight;
+    if (dlss.Active()) { renderWidth=adapter::DlssRenderExtent(renderWidth,dlss.Mode()); renderHeight=adapter::DlssRenderExtent(renderHeight,dlss.Mode()); }
+    // The target still has another size (first frame, a failed resize): draw as usual.
+    if (demo->width.load()!=renderWidth*2 || demo->height.load()!=renderHeight) return;
+    quadFrame.active=true;
+    if (viewWidth>=quadFrame.outputWidth && viewHeight>=quadFrame.outputHeight) return;
+    if (!quadState.load()) quadState.store(adapter::AllocateViewState(gameBase),std::memory_order_release);
+    if (!quadLateState.load()) quadLateState.store(adapter::AllocateViewState(gameBase),std::memory_order_release);
+    if (!quadState.load() || !quadLateState.load()) { QuadFail("no view state for the inner views"); return; }
+    const auto gaze=UpdatePairGaze(demo->frame);
+    xr::FrameState inner=demo->frame;
+    xr::FovRadians* fovs[2]{&inner.eyeLeft.fov,&inner.eyeRight.fov};
+    for (int eye=0;eye<2;++eye) {
+        const auto field=FieldOf(*fovs[eye]);
+        const auto look=adapter::foveation::ClampToField(gaze.smoothValid ? gaze.smooth[eye] : adapter::foveation::EyeGaze{},field);
+        float px=0,py=0;
+        adapter::foveation::TangentsToPixel(look,{0,0,quadFrame.outputWidth,quadFrame.outputHeight},field,px,py);
+        const auto place=adapter::foveation::PlaceCrop(quadPlace[eye],quadFrame.outputWidth,quadFrame.outputHeight,viewWidth,viewHeight,px,py,16,1.f);
+        quadFrame.window[eye]={place.ox,place.oy,viewWidth,viewHeight};
+        const auto part=adapter::foveation::WindowField(field,place.ox,place.oy,viewWidth,viewHeight,quadFrame.outputWidth,quadFrame.outputHeight);
+        fovs[eye]->angleLeft=std::atan(part.tanLeft); fovs[eye]->angleRight=std::atan(part.tanRight);
+        fovs[eye]->angleUp=std::atan(part.tanUp); fovs[eye]->angleDown=std::atan(part.tanDown);
+    }
+    const auto generation=demo->resizeGeneration.load();
+    std::string error;
+    renderQueue.Enqueue([] { quadInnerPass=true; });
+    demo->stereo.SetPairState(quadState.load());
+    struct Restore { ~Restore() { demo->stereo.SetPairState(nullptr); renderQueue.Enqueue([] { quadInnerPass=false; }); } } restore;
+    if (!demo->stereo.SubmitStereoPair(family,inner,SubmitEye,canvas,gameBase,error,&applied,demo->renderWorldViewOffset)) {
+        if (!error.empty()) QuadFail(error);
+        return;
+    }
+    if (!demo->pending || generation!=demo->resizeGeneration) return;
+    quadFrame.inner=true;
+    const auto count=quadInnerPairs.fetch_add(1)+1;
+    if (Interesting(count) || count%2700==0) Log("QuadViews pairs=%llu composed=%llu outerOnly=%llu view=%ux%u render=%ux%u output=%ux%u window=%d,%d/%d,%d gaze=%d",
+        static_cast<unsigned long long>(count),static_cast<unsigned long long>(quadComposed.load()),static_cast<unsigned long long>(quadOuterOnly.load()),
+        viewWidth,viewHeight,renderWidth,renderHeight,quadFrame.outputWidth,quadFrame.outputHeight,
+        quadFrame.window[0].x,quadFrame.window[0].y,quadFrame.window[1].x,quadFrame.window[1].y,gaze.smoothValid ? 1 : 0);
+    const auto inputs=PairDlssInputs();
+    const unsigned eyeWidth=demo->stereo.LastAtlas().left.width;
+    renderQueue.Enqueue([inputs,viewWidth,viewHeight,eyeWidth,keep=keepWorldDepthRequested] {
+        for (unsigned eye=0;eye<2;++eye) QuadStore(adapter::QuadViews::Inner,eye,inputs[eye],viewWidth,viewHeight,eye*eyeWidth,eyeWidth);
+        // The outer pair's renderer clears the shared depth target again.
+        foregroundDepth.Begin(keep);
+    });
+}
 // Game thread, per single-pass pair: each eye's rect and field in the pair's
 // target, and where that eye looks. The gaze comes in the head's frame; each
 // eye's own orientation (the runtime may cant the eyes) turns it into that
@@ -2533,42 +2724,21 @@ void PublishGazeVrs() {
     const auto& f=demo->frame;
     if (!f.viewsValid || !atlas.left.width || !atlas.left.height) return;
     adapter::foveation::Eye eyes[2];
-    const auto field=[](const xr::FovRadians& a) {
-        return adapter::foveation::EyeField{std::tan(a.angleLeft),std::tan(a.angleRight),std::tan(a.angleUp),std::tan(a.angleDown)};
-    };
     eyes[0].rect={atlas.left.x,atlas.left.y,atlas.left.width,atlas.left.height};
     eyes[1].rect={atlas.right.x,atlas.right.y,atlas.right.width,atlas.right.height};
-    eyes[0].field=field(f.eyeLeft.fov);
-    eyes[1].field=field(f.eyeRight.fov);
-    // The gaze in the head's tangents, through the blink policy.
-    const bool posed=f.headPoseValid && f.eyeLeft.poseValid && f.eyeRight.poseValid;
-    adapter::foveation::EyeGaze sample{};
-    const bool sampled=f.gazeValid && posed &&
-        adapter::foveation::DirectionToTangents(f.gazeInHead.x,f.gazeInHead.y,f.gazeInHead.z,sample);
-    const double nowMs=static_cast<double>(GetTickCount64());
-    const auto policy=adapter::foveation::UpdatePolicy(gazePolicy,gazePolicyConfig,sampled,sample.tx,sample.ty,nowMs);
-    const kf2vr::Quat eyeRot[2]{f.eyeLeft.pose.rot,f.eyeRight.pose.rot};
-    // A head-frame tangent point into one eye's own tangents.
-    const auto intoEye=[&](adapter::foveation::EyeGaze g, int e, adapter::foveation::EyeGaze& out) {
-        const float n=1.f/std::sqrt(g.tx*g.tx+g.ty*g.ty+1.f);
-        const kf2vr::Vec3 inTracking=f.head.rot.Rotate(kf2vr::Vec3{g.tx*n,g.ty*n,-n});
-        const kf2vr::Vec3 d=eyeRot[e].Conjugate().Rotate(inTracking);
-        return adapter::foveation::DirectionToTangents(d.x,d.y,d.z,out);
-    };
-    bool gaze=posed && policy.rawValid;
-    for (int e=0;e<2 && gaze;++e) gaze=intoEye(policy.raw,e,eyes[e].gaze);
+    eyes[0].field=FieldOf(f.eyeLeft.fov);
+    eyes[1].field=FieldOf(f.eyeRight.fov);
+    const PairGaze look=UpdatePairGaze(f);
+    const bool gaze=look.rawValid;
+    if (gaze) for (int e=0;e<2;++e) eyes[e].gaze=look.raw[e];
     // The foveated DLSS crop's centre, in each eye's render pixels.
-    if (posed && policy.smoothValid) {
-        bool ok=true;
-        for (int e=0;e<2 && ok;++e) {
-            adapter::foveation::EyeGaze g{};
-            ok=intoEye(policy.smooth,e,g);
-            if (!ok) break;
-            g=adapter::foveation::ClampToField(g,eyes[e].field);
+    if (look.smoothValid) {
+        for (int e=0;e<2;++e) {
+            const auto g=adapter::foveation::ClampToField(look.smooth[e],eyes[e].field);
             const adapter::foveation::EyeRect local{0,0,eyes[e].rect.width,eyes[e].rect.height};
             adapter::foveation::TangentsToPixel(g,local,eyes[e].field,dlssGazePixel[e][0],dlssGazePixel[e][1]);
         }
-        dlssGazeValid=ok;
+        dlssGazeValid=true;
     }
     // The spatial HUD's panels are drawn in the scene: each eye's view of
     // each panel (its bounds, a tenth wider) keeps every pixel.
@@ -2627,27 +2797,27 @@ void PublishGazeVrs() {
 // Single-pass stereo: both eyes from one submission, side by side.
 void QueuePairSnapshot() {
     PublishGazeVrs();
-    std::array<adapter::DlssEyeInput,2> inputs{};
+    auto inputs=PairDlssInputs();
     unsigned outputWidth=0,outputHeight=0;
-    const auto& atlas=demo->stereo.LastAtlas();
-    const unsigned eyeWidth=atlas.left.width;
-    if (dlss.Active() && demo->stereo.LastPairValid() && atlas.left.x==0 && atlas.left.y==0 && eyeWidth &&
-        atlas.right.x==eyeWidth && atlas.right.y==0 && atlas.right.width==eyeWidth && atlas.left.height) {
+    const unsigned eyeWidth=demo->stereo.LastAtlas().left.width;
+    if (inputs[0].valid) {
         for (unsigned eye=0;eye<2;++eye) {
-            auto& input=inputs[eye];
-            input.view=demo->stereo.LastPair()[eye].view;
-            input.projection=demo->stereo.LastPair()[eye].projection;
-            input.jitter=dlssJitter;
-            input.renderX=eye*eyeWidth; input.renderWidth=eyeWidth; input.renderHeight=atlas.left.height;
-            input.gazeValid=dlssGazeValid;
-            input.gazeX=dlssGazePixel[eye][0]; input.gazeY=dlssGazePixel[eye][1];
-            input.valid=true;
+            inputs[eye].gazeValid=dlssGazeValid;
+            inputs[eye].gazeX=dlssGazePixel[eye][0]; inputs[eye].gazeY=dlssGazePixel[eye][1];
         }
-        outputWidth=adapter::ScaledEyeExtent(demo->backend.RecommendedWidth(),eyeRenderPercent);
-        outputHeight=adapter::ScaledEyeExtent(demo->backend.RecommendedHeight(),eyeRenderPercent);
+        outputWidth=EyeOutputWidth();
+        outputHeight=EyeOutputHeight();
     }
-    renderQueue.Enqueue([inputs,outputWidth,outputHeight,eyeWidth] {
+    renderQueue.Enqueue([inputs,outputWidth,outputHeight,eyeWidth,quad=quadFrame] {
         for (unsigned eye=0;eye<2;++eye) {
+            if (quad.active) {
+                const unsigned viewWidth=quad.window[eye].width ? quad.window[eye].width : quad.outputWidth;
+                const unsigned viewHeight=quad.window[eye].height ? quad.window[eye].height : quad.outputHeight;
+                demo->render.eyeCopied[eye]=QuadStore(adapter::QuadViews::Outer,eye,inputs[eye],viewWidth,viewHeight,eye*eyeWidth,eyeWidth) &&
+                    QuadFinish(eye,quad);
+                if (!demo->render.eyeCopied[eye]) Log("Quad views eye snapshot failed: %s",eye?"right":"left");
+                continue;
+            }
             demo->render.eyeCopied[eye]=SnapshotEye(eye,inputs[eye],outputWidth,outputHeight,eye*eyeWidth,eyeWidth,
                 demo->render.eyeDepth[eye].Get());
             if (!demo->render.eyeCopied[eye]) Log("Single-pass eye snapshot failed: %s",eye?"right":"left");
@@ -3002,6 +3172,7 @@ void StopDemoRuntime() {
     demo->eyeAtlas.Reset();
     demo->render.sceneDepth.Reset(); demo->render.dlssOutput={}; demo->render.eyeDepth={};
     dlss.Shutdown();
+    quadViews.Shutdown();
     demo->backend.Shutdown(); demo->ready=false;
     // Keep the virtual pad connected but neutral to balance held input release.
     Log("XR shutdown completed; virtual gamepad neutral; stock scene submission restored");
@@ -3472,7 +3643,7 @@ void STDMETHODCALLTYPE HookClearDepth(ID3D11DeviceContext* context,ID3D11DepthSt
         Log("Foreground world depth preserved count=%llu",static_cast<unsigned long long>(preservedForegroundDepth));
     if (!flags) return;
     originalClearDepth(context,view,flags,depth,stencil);
-    if ((flags&D3D11_CLEAR_DEPTH) && eyeMask.Enabled() && context==gameContext && OnRenderCommandThread())
+    if ((flags&D3D11_CLEAR_DEPTH) && eyeMask.Enabled() && !quadInnerPass && context==gameContext && OnRenderCommandThread())
         eyeMask.AfterClear(context,view,depth,nullptr,originalSetTargets,originalDraw);
 }
 // D3D11 RHIClear (0xcb60e0, RHI slot 0x7b8: rhi, bClearColor, color, bClearDepth,
@@ -3504,7 +3675,7 @@ void HookRhiClear(void* rhi,std::uint32_t clearColor,const float* color,std::uin
     // The clear quad covers the viewport: the eye mask goes into the eyes it covered.
     ComPtr<ID3D11DepthStencilView> masked;
     D3D11_VIEWPORT viewport{}; UINT viewports=1;
-    if (clearDepth && eyeMask.Enabled() && gameContext && OnRenderCommandThread()) {
+    if (clearDepth && eyeMask.Enabled() && !quadInnerPass && gameContext && OnRenderCommandThread()) {
         gameContext->OMGetRenderTargets(0,nullptr,&masked);
         gameContext->RSGetViewports(&viewports,&viewport);
     }
@@ -4176,7 +4347,13 @@ std::uint64_t HookInitViews(void* renderer) {
             // With left-eye occlusion, the right eye's state-free pass runs
             // first so the left eye's occlusion pass is the last to touch any
             // shared per-object visibility data before its queries render.
-            const bool rightFirst=singlePassOcclusion && rightEyeLateState.load(std::memory_order_acquire);
+            // Quad views' inner pair: its left eye has a state of its own, and
+            // so does its right eye's late pass.
+            void* pairState=nullptr; std::memcpy(&pairState,views+8,sizeof(pairState));
+            void* const quadPair=quadState.load(std::memory_order_acquire);
+            void* const pairLate=quadPair && pairState==quadPair ? quadLateState.load(std::memory_order_acquire) :
+                rightEyeLateState.load(std::memory_order_acquire);
+            const bool rightFirst=singlePassOcclusion && pairLate;
             // KF2's GPU HiZ culling (0x327370 -> 0x316510, enabled by
             // 0x1ec2398, set by the settings code at 0x67bb20) culls with
             // views[0] against a HiZ chain of the whole two-eye depth target,
@@ -4209,7 +4386,7 @@ std::uint64_t HookInitViews(void* renderer) {
                 // as rightEyeLateState, so nothing else touches the left
                 // eye's view state in the frame.
                 const bool stateless=i==1 && !singlePassRightOcclusion && !singlePassSeparateState;
-                void* late=singlePassOcclusion ? rightEyeLateState.load(std::memory_order_acquire) : nullptr;
+                void* late=singlePassOcclusion ? pairLate : nullptr;
                 const bool leftCulls=singlePassOcclusion && late;
                 if (i==0 && !leftCulls && !singlePassLeftOcclusion && !singlePassSeparateState)
                     *reinterpret_cast<std::uint32_t*>(view+0x1218)|=0x30;
@@ -4351,6 +4528,17 @@ bool InstallHooks(HINSTANCE module) {
             hooks.push_back({contextTable[41],
                 reinterpret_cast<void*>(&HookDispatch),reinterpret_cast<void**>(&originalDispatch)});
         }
+        // Read before hooks run; replaces VRS and the DLSS crop, which describe
+        // one view of each eye.
+        singlePassSplit=singlePass && wcsstr(GetCommandLineW(),L"-kf2vr-sp-split")!=nullptr;
+        if (quadRequested && (!singlePass || singlePassSplit)) Log("QuadViews requested without single-pass stereo; off");
+        else if (quadRequested) {
+            quadEnabled=true;
+            dlss.ConfigureFovea(false,1.f,0.f,false);
+            const double share=quadPercent/100.0;
+            Log("QuadViews on size=%u%% of each axis feather=%.0f%% pixels=%.0f%% of one full view; VRS and foveated DLSS off, eye mask on the outer views only",
+                quadPercent,quadFeather*100,200*share*share);
+        }
         {
             wchar_t mode[16]{}, rings[128]{};
             const DWORD modeLength=GetEnvironmentVariableW(L"KF2VR_VRS",mode,16);
@@ -4372,7 +4560,8 @@ bool InstallHooks(HINSTANCE module) {
             const bool upscaling=dlssLength && dlssLength<32 && _wcsicmp(dlssMode,L"off")!=0 && _wcsicmp(dlssMode,L"dlaa")!=0;
             if (upscaling) adapter::foveation::CapAtQuarter(parsed);
             std::string why;
-            if (requested && !singlePass) Log("GazeVrs requested without single-pass stereo; off");
+            if (requested && quadEnabled) Log("GazeVrs requested with quad views; off");
+            else if (requested && !singlePass) Log("GazeVrs requested without single-pass stereo; off");
             else if (requested && gazeVrs.Configure(true,fixed ? adapter::GazeVrs::Centre::Fixed : adapter::GazeVrs::Centre::Gaze,parsed,why)) {
                 std::string text;
                 for (int i=0;i<parsed.count;++i) text+=std::to_string(static_cast<int>(parsed.degrees[i]))+":"+adapter::foveation::Name(parsed.rate[i])+",";
@@ -4545,6 +4734,17 @@ DWORD WINAPI AdapterMain(void* parameter) {
         }
         Log("DLSS revision=2 mode=%s sharpness=%.2f ngxDirectory=%ls",adapter::DlssModeName(mode),dlss.Sharpness(),
             ngxDirectory.c_str());
+        {
+            wchar_t text[16]{};
+            DWORD length=GetEnvironmentVariableW(L"KF2VR_QUAD_VIEWS",text,16);
+            quadRequested=length && length<16 && _wcsicmp(text,L"1")==0;
+            length=GetEnvironmentVariableW(L"KF2VR_QUAD_VIEWS_SIZE",text,16);
+            if (length && length<16) {
+                wchar_t* end=nullptr; const long value=std::wcstol(text,&end,10);
+                if (end && *end==0 && value>=35 && value<=70) quadPercent=static_cast<unsigned>(value);
+                else Log("QuadViews size refused: expected an integer from 35 to 70");
+            }
+        }
         {
             wchar_t text[16]{};
             const DWORD length=GetEnvironmentVariableW(L"KF2VR_DLSS_FOVEA",text,16);

@@ -203,6 +203,10 @@ void* RightEyeViewState(std::uintptr_t baseAddress) {
 } // namespace
 
 void* AllocateRightEyeViewState(std::uintptr_t baseAddress) { return RightEyeViewState(baseAddress); }
+void* AllocateViewState(std::uintptr_t baseAddress) {
+    const auto allocate = baseAddress + build::Rva(pinned::kAllocateViewStateRva);
+    return Executable(allocate) ? reinterpret_cast<void*(*)()>(allocate)() : nullptr;
+}
 
 namespace {
 void ConfigureEye(ViewCopy& copy, const EyeMatrices& matrices, const EyeRect& rect,
@@ -359,6 +363,10 @@ bool StereoViews::SubmitStereoPair(void* familyPointer, const xr::FrameState& fr
     // the left eye's occlusion results. Only when the stock view has a state.
     if (!singleViewDiagnostic_ && !splitSubmit_ && separateRightState_ && view.state)
         if (void* state = RightEyeViewState(baseAddress)) right.Set(pinned::view::kState, state);
+    if (!singleViewDiagnostic_ && pairState_ && view.state) {
+        left.Set(pinned::view::kState, pairState_);
+        right.Set(pinned::view::kState, pairState_);
+    }
     lastSubmittedValid_ = false;
     lastPairValid_ = false;
     lastSubmitted_ = matrices[singleViewDiagnostic_?singleEye_:0];

@@ -141,6 +141,23 @@ int main() {
         std::vector<std::uint8_t> all(8,2);
         Expect(Near(ShadingShare(flat,all,e2,2,4,16),1.0/16),"hidden index counts as 4x4");
     }
+    // A quad-view window's field: the same point of the scene lands on the same
+    // output pixel through the window as through the whole eye.
+    {
+        const EyeField f{-1.2f,1.f,1.1f,-1.2f};
+        const auto part=WindowField(f,320,160,1344,1344,2688,2688);
+        const EyeRect whole{0,0,2688,2688}, inner{320,160,1344,1344};
+        bool same=true;
+        for (const EyeGaze g:{EyeGaze{0,0},EyeGaze{-.4f,.6f},EyeGaze{.1f,-.05f}}) {
+            float ax=0,ay=0,bx=0,by=0;
+            TangentsToPixel(g,whole,f,ax,ay); TangentsToPixel(g,inner,part,bx,by);
+            same=same && Near(ax,bx,.02) && Near(ay,by,.02);
+        }
+        Expect(same,"window field lines up with the whole field");
+        const auto all=WindowField(f,0,0,2688,2688,2688,2688);
+        Expect(Near(all.tanLeft,f.tanLeft) && Near(all.tanRight,f.tanRight) && Near(all.tanUp,f.tanUp) && Near(all.tanDown,f.tanDown),
+               "a full window is the whole field");
+    }
     // The eye mask's geometry.
     {
         using kf2vr::adapter::eyemask::Build;

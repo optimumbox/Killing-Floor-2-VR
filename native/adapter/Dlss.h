@@ -88,7 +88,9 @@ public:
     DlssMode Mode() const noexcept { return mode_; }
     // Requested and not failed. Read by the game thread to size the eye passes.
     bool Active() const noexcept { return mode_!=DlssMode::Off && !failed_.load(std::memory_order_acquire); }
-    // Render thread. color: the completed eye image (render size, top-left).
+    // Render thread. eye: 0 left, 1 right; 2 and 3 are quad views' inner left
+    // and right views, each with its own history.
+    // color: the completed eye image (render size, top-left).
     // depth: the scene depth texture (D24S8 family, at least render size).
     // output: output-size texture in the colour's UNORM format with UAV binding.
     bool Evaluate(ID3D11Device* device, ID3D11DeviceContext* context, unsigned eye,

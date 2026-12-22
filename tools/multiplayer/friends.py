@@ -29,7 +29,7 @@ from workshop_map import MAP_NAME, ensure_map, add_map_path, receipt as map_rece
 from launch_menu import (DIFFICULTIES, LENGTHS, host_url, installed_maps,
                          installed_solo_maps, resolve_solo_map, choose_options)
 from workshop_loadout import (VRS_MIN_DEGREES, VRS_MAX_DEGREES, VRS_DEFAULT_DEGREES, VRS_OUTSIDE_LABELS, vrs_rings,
-                              FOVEA_MIN_CROP, FOVEA_MAX_CROP, FOVEA_DEFAULT_CROP, parse_mods, load_preferences, save_preferences, save_dlss_preferences, prepare_content,
+                              FOVEA_MIN_CROP, FOVEA_MAX_CROP, FOVEA_DEFAULT_CROP, QUAD_MIN_SIZE, QUAD_MAX_SIZE, QUAD_DEFAULT_SIZE, parse_mods, load_preferences, save_preferences, save_dlss_preferences, prepare_content,
                               configure_content, configure_mod_settings, damage_popups_enabled, HEADSET_PRESETS,
                               KF2VR_FULL_WORKSHOP_URL)
 from session import digest, config_hashes, role_config, set_ini, read_ini, log_text, unreal_command, check_port
@@ -290,6 +290,10 @@ def role_environment(environment, role):
     if role.get("role") == "driver" and role.get("native_adapter") and role.get("eye_mask"):
         # Native: the lens's hidden area skipped (single-pass only).
         result["KF2VR_EYE_MASK"] = "1"
+    if role.get("role") == "driver" and role.get("native_adapter") and role.get("quad_views"):
+        # Native: a second, gaze-following pair of views (single-pass only).
+        result["KF2VR_QUAD_VIEWS"] = "1"
+        result["KF2VR_QUAD_VIEWS_SIZE"] = str(role.get("quad_views_size", QUAD_DEFAULT_SIZE))
     if role.get("dlss", "off") != "off" and role.get("role") == "driver" and role.get("native_adapter"):
         # The adapter loads nvngx_dlss.dll from the release's native folder.
         result["KF2VR_DLSS"] = role["dlss"]
@@ -533,6 +537,8 @@ def configure_role(run, name, user, game, args):
             role["foveated_dlss"] = getattr(args, "foveated_dlss", False) is True
             role["foveated_dlss_crop"] = getattr(args, "foveated_dlss_crop", None) or FOVEA_DEFAULT_CROP
             role["eye_mask"] = getattr(args, "eye_mask", False) is True
+            role["quad_views"] = getattr(args, "quad_views", False) is True
+            role["quad_views_size"] = getattr(args, "quad_views_size", None) or QUAD_DEFAULT_SIZE
             requested_percent = getattr(args, "eye_render_percent", None)
             role["eye_render_percent"] = import_preferences(configs, eye_percent=requested_percent,
                                                             root=getattr(args, "profile_root", None))
@@ -641,6 +647,12 @@ def parse_options(argv=None):
                              f"(saved, initially {FOVEA_DEFAULT_CROP})")
     parser.add_argument("--eye-mask", action=argparse.BooleanOptionalAction, default=None,
                         help="VR, single-pass: skip drawing what the headset's lenses hide (saved, initially off)")
+    parser.add_argument("--quad-views", action=argparse.BooleanOptionalAction, default=None,
+                        help="VR, single-pass: draw a full-detail window where you look and a low-detail whole view; "
+                             "replaces eye-tracked VRS and foveated DLSS (saved, initially off)")
+    parser.add_argument("--quad-views-size", type=int, default=None,
+                        help=f"Quad views: each view, {QUAD_MIN_SIZE}-{QUAD_MAX_SIZE} percent of each axis "
+                             f"(saved, initially {QUAD_DEFAULT_SIZE})")
     parser.add_argument("--hbao", action=argparse.BooleanOptionalAction, default=None,
                         help="HBAO+ ambient occlusion (saved, initially on); VR")
     parser.add_argument("--reflections", action=argparse.BooleanOptionalAction, default=None,
@@ -748,6 +760,10 @@ def parse_options(argv=None):
         parser.error("--foveated-dlss requires --vr")
     if args.eye_mask and not args.vr:
         parser.error("--eye-mask requires --vr")
+    if args.quad_views and not args.vr:
+        parser.error("--quad-views requires --vr")
+    if args.quad_views_size is not None and not QUAD_MIN_SIZE <= args.quad_views_size <= QUAD_MAX_SIZE:
+        parser.error(f"--quad-views-size must be from {QUAD_MIN_SIZE} to {QUAD_MAX_SIZE}")
     if args.foveated_dlss_crop is not None and not FOVEA_MIN_CROP <= args.foveated_dlss_crop <= FOVEA_MAX_CROP:
         parser.error(f"--foveated-dlss-crop must be from {FOVEA_MIN_CROP} to {FOVEA_MAX_CROP}")
     if (args.eye_render_percent is not None and not args.vr
