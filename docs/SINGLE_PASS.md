@@ -19,11 +19,13 @@ single-view code, so two views in one scene needed the following fixes.
   pop-up text) and flickered the right eye. Both views now run KF2's own
   per-view visibility, setup and translucency sorting, with the family-wide
   steps (including shadow setup for both views) once per frame.
-- **Occlusion culling from the left eye.** UE3 keeps one pending occlusion
+- **Occlusion culling in each eye.** UE3 keeps one pending occlusion
   query per object in the player's view state, so two views in one frame
-  overwrote each other's queries. The right eye runs visibility without a view
-  state (frustum culling) and then takes a state of its own for late passes;
-  the left eye keeps the player's state and runs occlusion queries alone.
+  overwrote each other's queries. The left eye keeps the player's state; the
+  right eye has one of its own (rightEyeLateState), and each runs visibility
+  and queries as the renderer's only view. `-kf2vr-sp-no-right-culling` returns
+  the right eye to frustum culling, as in the October releases, where it drew
+  everything behind walls. native.log: `EyeCulling` counts what each eye keeps.
   KF2's GPU HiZ culling, which used views[0] against the whole two-eye depth
   buffer, is off with it. The left eye's queries were drawn with the right
   eye's view constants still in the GPU buffer (the RHI fills a shadow copy and

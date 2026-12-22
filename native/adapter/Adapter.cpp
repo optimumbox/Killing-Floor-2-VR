@@ -156,9 +156,9 @@ std::array<std::byte,0xa0> leftQueryConstants{};
 bool leftQueryConstantsPending=false;
 // The view whose queries run now, for the constants above.
 const void* occlusionTestView=nullptr;
-// Quad views: the right eye runs occlusion queries too, in its own state
+// The right eye runs occlusion queries too, in its own state
 // (rightEyeLateState). -kf2vr-sp-no-right-culling leaves it frustum culled.
-bool quadRightCulling=false;
+bool rightCulling=false;
 std::uint64_t queryConstantWrites=0;
 // Render thread: the game's D3D11 context, from OMSetRenderTargets (single-pass only).
 ID3D11DeviceContext* gameContext=nullptr;
@@ -4362,7 +4362,7 @@ void HookBeginOcclusionTests(void* renderer) {
     // The engine sees one view at a time: the left eye, then the right eye
     // where that culls for itself.
     void* rightState=nullptr; std::memcpy(&rightState,views+0x1380+8,sizeof(rightState));
-    const bool rightTests=count==4 && quadRightCulling && rightState==rightEyeLateState.load(std::memory_order_acquire)
+    const bool rightTests=rightCulling && rightState==rightEyeLateState.load(std::memory_order_acquire)
         && (*reinterpret_cast<const std::uint32_t*>(views+0x1380+0x1218)&0x20)==0;
     const std::int32_t one=1; std::memcpy(base+0x74,&one,sizeof(one));
     for (int eye=0;eye<(rightTests ? 2 : 1);++eye) {
@@ -4463,7 +4463,7 @@ std::uint32_t HookPrePass(void* renderer,std::uint32_t group,std::uint32_t clear
                 static_cast<unsigned long long>(c.unknown),static_cast<unsigned long long>(prePass.meshes[0]),
                 static_cast<unsigned long long>(prePass.meshes[1]),static_cast<unsigned long long>(prePass.own[0]),
                 static_cast<unsigned long long>(prePass.own[1]),static_cast<unsigned long long>(prePass.own[2]),
-                static_cast<unsigned long long>(prePass.own[3]),quadRightCulling,sharedDraws.LastRejection().c_str());
+                static_cast<unsigned long long>(prePass.own[3]),rightCulling,sharedDraws.LastRejection().c_str());
     }
     prePass.armed=prePass.ready=false;
     return result;
@@ -4509,13 +4509,14 @@ std::uint32_t HookDepthList(void* list,void* view,void* visible) { return DrawSt
 using OcclusionCullFn=std::uint64_t(*)(void*,void*);
 OcclusionCullFn originalOcclusionCull=nullptr;
 std::vector<std::uint32_t> eyeVisible[2]; std::int32_t eyeVisibleBits[2]{};
+std::uint64_t eyeObjects[2]{}, eyeObjectFrames=0;
 std::uint64_t HookOcclusionCull(void* scene,void* view) {
     const auto result=originalOcclusionCull(scene,view);
     std::byte* views=singlePassPairViews;
-    if (!views || singlePassViewCount!=4 || !singlePassOcclusion) return result;
+    if (!views || !singlePassOcclusion) return result;
     auto* bytes=static_cast<std::byte*>(view);
     const auto index=(bytes-views)/0x1380;
-    if (index<0 || index>3) return result;
+    if (index<0 || index>=singlePassViewCount) return result;
     const auto eye=index&1; const bool whole=index<2;
     auto& seen=eyeVisible[eye]; auto& seenBits=eyeVisibleBits[eye];
     std::uint32_t* words=nullptr; std::int32_t bits=0;
@@ -4523,7 +4524,16 @@ std::uint64_t HookOcclusionCull(void* scene,void* view) {
     if (!words) words=reinterpret_cast<std::uint32_t*>(bytes+0x638);
     if (bits<=0) { if (whole) seenBits=0; return result; }
     const std::size_t count=(static_cast<std::size_t>(bits)+31)/32;
-    if (whole) { seen.assign(words,words+count); seenBits=bits; return result; }
+    if (whole) {
+        // Objects each eye keeps: near equal while both cull.
+        for (std::size_t i=0;i<count;++i) eyeObjects[eye]+=std::popcount(words[i]);
+        if (eye==0 && (Interesting(++eyeObjectFrames) || eyeObjectFrames%2700==0))
+            Log("EyeCulling frames=%llu views=%d rightCulling=%d objects left=%llu right=%llu",
+                static_cast<unsigned long long>(eyeObjectFrames),singlePassViewCount,rightCulling?1:0,
+                static_cast<unsigned long long>(eyeObjects[0]),static_cast<unsigned long long>(eyeObjects[1]));
+        if (singlePassViewCount==4) { seen.assign(words,words+count); seenBits=bits; }
+        return result;
+    }
     if (bits!=seenBits) return result;
     std::uint64_t hidden=0;
     for (std::size_t i=0;i<count;++i) {
@@ -4574,10 +4584,10 @@ std::uint64_t HookInitViews(void* renderer) {
                 return (i<2 ? rightEyeLateState : innerLateStates[i-2]).load(std::memory_order_acquire);
             };
             const bool rightFirst=singlePassOcclusion && lateState(1);
-            // Quad views: each inner view follows its eye, whose culling it
-            // reuses (HookOcclusionCull). The right eye culls with queries of
-            // its own, in its own state, alone in the renderer like the left.
-            const bool rightCulls=count==4 && rightFirst && quadRightCulling;
+            // The right eye culls with queries of its own, in its own state,
+            // alone in the renderer like the left. Quad views: each inner view
+            // follows its eye, whose culling it reuses (HookOcclusionCull).
+            const bool rightCulls=rightFirst && rightCulling;
             constexpr std::int32_t quadOrder[4]{1,3,0,2};
             // KF2's GPU HiZ culling (0x327370 -> 0x316510, enabled by
             // 0x1ec2398, set by the settings code at 0x67bb20) culls with
@@ -4609,7 +4619,8 @@ std::uint64_t HookInitViews(void* renderer) {
                 // with KF2's own occlusion-disabled flags.
                 // With left-eye occlusion the right eye's state is restored
                 // as rightEyeLateState, so nothing else touches the left
-                // eye's view state in the frame.
+                // eye's view state in the frame. With rightCulling the right
+                // eye already has that state here and culls and queries in it.
                 const bool ownCulling=i==1 && rightCulls;
                 const bool stateless=i>=1 && !ownCulling && (i>=2 || (!singlePassRightOcclusion && !singlePassSeparateState));
                 void* late=singlePassOcclusion ? lateState(i<1 ? 1 : i) : nullptr;
@@ -4742,7 +4753,8 @@ bool InstallHooks(HINSTANCE module) {
                 reinterpret_cast<void*>(&HookInitViews),reinterpret_cast<void**>(&originalInitViews)});
             hooks.push_back({reinterpret_cast<void*>(gameBase+0x902560),
                 reinterpret_cast<void*>(&HookBeginOcclusionTests),reinterpret_cast<void**>(&originalBeginOcclusionTests)});
-            quadRightCulling=quadRequested && wcsstr(GetCommandLineW(),L"-kf2vr-sp-no-right-culling")==nullptr;
+            rightCulling=wcsstr(GetCommandLineW(),L"-kf2vr-sp-no-right-culling")==nullptr &&
+                wcsstr(GetCommandLineW(),L"-kf2vr-sp-separate-state")==nullptr && wcsstr(GetCommandLineW(),L"-kf2vr-sp-right-occlusion")==nullptr;
             const bool shareDraws=quadRequested && adapter::build::selected==adapter::build::Store::Steam &&
                 wcsstr(GetCommandLineW(),L"-kf2vr-no-shared-draws")==nullptr;
             sharedDrawsEnabled=shareDraws;
