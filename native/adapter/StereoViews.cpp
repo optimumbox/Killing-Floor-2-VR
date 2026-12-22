@@ -3,6 +3,8 @@
 #include "Dlss.h"
 #include "kf2vr/Basis.h"
 
+#include "kf2vr/adapter/GameBuild.h"
+#include <optional>
 #include <windows.h>
 #include <DirectXMath.h>
 #include <algorithm>
@@ -229,6 +231,32 @@ void ConfigureEye(ViewCopy& copy, const EyeMatrices& matrices, const EyeRect& re
 }
 } // namespace
 
+namespace {
+// KF2's view setup reads its console variable "PreViewTranslation": non-zero
+// keeps the view's own origin and records it, zero reuses the recorded one and
+// derives every translated matrix from that. While this lives, setup finds a
+// variable whose value is zero. Only after an ordinary setup recorded one.
+class ReuseViewOrigin {
+public:
+    ReuseViewOrigin(std::uintptr_t baseAddress,bool wanted) {
+        if (!wanted || build::selected!=build::Store::Steam) return;
+        const auto flags=*reinterpret_cast<const std::uint32_t*>(baseAddress+0x221e360);
+        if ((flags&3)!=3) return;
+        variable_=reinterpret_cast<void**>(baseAddress+0x221e358);
+        original_=*variable_; *variable_=&object_;
+    }
+    ~ReuseViewOrigin() { if (variable_) *variable_=original_; }
+    ReuseViewOrigin(const ReuseViewOrigin&)=delete;
+    ReuseViewOrigin& operator=(const ReuseViewOrigin&)=delete;
+private:
+    static std::int32_t Zero(void*) { return 0; }
+    using Get=std::int32_t(*)(void*);
+    static constexpr Get table_[8]{&Zero,&Zero,&Zero,&Zero,&Zero,&Zero,&Zero,&Zero}; // GetInt: +0x20.
+    struct Object { const Get* table=table_; } object_;
+    void** variable_=nullptr; void* original_=nullptr;
+};
+} // namespace
+
 bool IsValidWorldViewOffset(const Vec3& offset) noexcept {
     return Finite(offset.x) && Finite(offset.y) && Finite(offset.z) &&
         offset.LengthSq() <= kMaxWorldViewOffset * kMaxWorldViewOffset;
@@ -386,6 +414,7 @@ bool StereoViews::SubmitStereoPair(void* familyPointer, const xr::FrameState& fr
         ApplyDlssJitter(drawn[1].projection, {jitterX_, jitterY_}, atlas.right.width, atlas.right.height);
     }
     ConfigureEye(left, drawn[singleViewDiagnostic_?singleEye_:0], atlas.left, random, initialize);
+    std::optional<ReuseViewOrigin> shared; shared.emplace(baseAddress, inner && sharedOrigin_);
     if (!singleViewDiagnostic_) ConfigureEye(right, drawn[1], atlas.right, random, initialize);
     if (inner) {
         std::array<EyeMatrices, 2> drawnInner = innerMatrices;
@@ -396,6 +425,7 @@ bool StereoViews::SubmitStereoPair(void* familyPointer, const xr::FrameState& fr
         ConfigureEye(innerLeft, drawnInner[0], innerAtlas.left, random, initialize);
         ConfigureEye(innerRight, drawnInner[1], innerAtlas.right, random, initialize);
     }
+    shared.reset();
     void* eyes[]{left.Data(), singleViewDiagnostic_?nullptr:right.Data(),
                  inner?innerLeft.Data():nullptr, inner?innerRight.Data():nullptr};
     // Declared after the copies: on every C++ unwind, restore family ownership

@@ -79,6 +79,9 @@ public:
     const std::array<EyeMatrices, 2>& LastInner() const noexcept { return lastInner_; }
     const StereoAtlas& LastInnerAtlas() const noexcept { return lastInnerAtlas_; }
     bool LastInnerValid() const noexcept { return lastInnerValid_; }
+    // Four views: every view's object transforms start from the left eye's
+    // origin, so one draw can serve them all (SharedDraws). Steam build only.
+    void SetSharedOrigin(bool shared) noexcept { sharedOrigin_=shared; }
     // Single-pass stereo: submit the two eye views of one viewport draw as two
     // one-view scene submissions (one renderer each, as in sequential passes)
     // instead of one two-view family. The callbacks run on the game thread
@@ -106,6 +109,7 @@ private:
     std::array<EyeMatrices, 2> lastInner_{};
     StereoAtlas lastInnerAtlas_{};
     bool lastInnerValid_=false;
+    bool sharedOrigin_=false;
     bool splitSubmit_=false;
     bool separateRightState_=false;
     EyeSubmitCallback beforeEye_=nullptr, afterEye_=nullptr;

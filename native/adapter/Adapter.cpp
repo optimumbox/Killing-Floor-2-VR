@@ -69,6 +69,7 @@
 #include "GazeVrs.h"
 #include "EyeMask.h"
 #include "QuadViews.h"
+#include "SharedDraws.h"
 #include "ProjectileToss.h"
 #include "MenuPointerInput.h"
 #include "MenuNativeLayout.h"
@@ -194,6 +195,10 @@ float quadFeather=.2f;
 std::atomic<bool> quadFailed{false};
 QuadFrame quadFrame;                              // Game thread.
 adapter::foveation::CropState quadPlace[2];       // Game thread.
+// Quad views' static depth prepass: one draw for the views that all see a mesh.
+// -kf2vr-no-shared-draws leaves every view to draw its own.
+adapter::SharedDraws sharedDraws;                 // Render thread.
+std::atomic<bool> sharedDrawsEnabled{false};
 // The inner views' own states for late passes, as rightEyeLateState.
 std::atomic<void*> innerLateStates[2]{};
 adapter::QuadViews quadViews;                     // Render thread.
@@ -2395,6 +2400,7 @@ void HookSubmit(void* canvas,void* family) {
                     if (singlePass && singlePassOcclusion && !rightEyeLateState.load(std::memory_order_relaxed))
                         rightEyeLateState.store(adapter::AllocateRightEyeViewState(gameBase),std::memory_order_release);
                     quadFrame={};
+                    demo->stereo.SetSharedOrigin(sharedDrawsEnabled);
                     xr::FrameState inner{};
                     if (QuadActive() && aimReady && demo->frame.shouldRender && demo->frame.viewsValid) PrepareQuad(inner);
                     if (aimReady && demo->frame.shouldRender && demo->frame.viewsValid &&
@@ -3759,6 +3765,7 @@ void STDMETHODCALLTYPE HookDrawIndexed(ID3D11DeviceContext* context,UINT count,U
                 static_cast<unsigned long long>(queryConstantWrites));
         }
     }
+    if (sharedDraws.Active() && context==gameContext) { sharedDraws.Draw([&] { originalDrawIndexed(context,count,start,base); }); return; }
     originalDrawIndexed(context,count,start,base);
 }
 // KFGame's FBatchedElements quad path (0x8bc6cd) calls RHI slot 0x758.
@@ -3775,7 +3782,34 @@ void STDMETHODCALLTYPE HookDraw(ID3D11DeviceContext* context,UINT count,UINT sta
             TraceSelectorTarget(context,target.Get(),"draw",alpha.context!=nullptr);
         }
     }
+    if (sharedDraws.Active() && context==gameContext) { sharedDraws.Draw([&] { originalDraw(context,count,start); }); return; }
     originalDraw(context,count,start);
+}
+using DrawIndexedInstanced=void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*,UINT,UINT,UINT,INT,UINT);
+DrawIndexedInstanced originalDrawIndexedInstanced=nullptr;
+void STDMETHODCALLTYPE HookDrawIndexedInstanced(ID3D11DeviceContext* context,UINT count,UINT instances,UINT start,INT base,UINT first) {
+    if (sharedDraws.Active() && context==gameContext) { sharedDraws.Draw([&] { originalDrawIndexedInstanced(context,count,instances,start,base,first); }); return; }
+    originalDrawIndexedInstanced(context,count,instances,start,base,first);
+}
+using DrawInstanced=void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*,UINT,UINT,UINT,UINT);
+DrawInstanced originalDrawInstanced=nullptr;
+void STDMETHODCALLTYPE HookDrawInstanced(ID3D11DeviceContext* context,UINT count,UINT instances,UINT start,UINT first) {
+    if (sharedDraws.Active() && context==gameContext) { sharedDraws.Draw([&] { originalDrawInstanced(context,count,instances,start,first); }); return; }
+    originalDrawInstanced(context,count,instances,start,first);
+}
+using CreatePixelShaderFn=HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*,const void*,SIZE_T,ID3D11ClassLinkage*,ID3D11PixelShader**);
+CreatePixelShaderFn originalCreatePixelShader=nullptr;
+HRESULT STDMETHODCALLTYPE HookCreatePixelShader(ID3D11Device* device,const void* code,SIZE_T size,ID3D11ClassLinkage* linkage,ID3D11PixelShader** shader) {
+    const HRESULT result=originalCreatePixelShader(device,code,size,linkage,shader);
+    if (SUCCEEDED(result) && shader && *shader) adapter::SharedDraws::Remember(*shader,code,size);
+    return result;
+}
+using CreateVertexShaderFn=HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*,const void*,SIZE_T,ID3D11ClassLinkage*,ID3D11VertexShader**);
+CreateVertexShaderFn originalCreateVertexShader=nullptr;
+HRESULT STDMETHODCALLTYPE HookCreateVertexShader(ID3D11Device* device,const void* code,SIZE_T size,ID3D11ClassLinkage* linkage,ID3D11VertexShader** shader) {
+    const HRESULT result=originalCreateVertexShader(device,code,size,linkage,shader);
+    if (SUCCEEDED(result) && shader && *shader) adapter::SharedDraws::Remember(*shader,code,size);
+    return result;
 }
 // FSceneRenderer lighting for one depth-priority group (KFGame.exe 0x911620):
 // renderer, DPG, accumulated result flags. Views TArray: data +0x6c, count
@@ -4327,6 +4361,127 @@ void HookBeginOcclusionTests(void* renderer) {
     leftQueryConstantsPending=false;
     std::memcpy(base+0x74,&count,sizeof(count));
 }
+// The depth prepass (0x913350: renderer, depth group, clear, view or -1) calls
+// 0x913440 for each view, which clears the view's depth, draws the static
+// lists and then its dynamic primitives. With four views the left eye goes
+// last, and draws once what several views see; the others draw the rest of
+// their own. Static visibility is a bit array at view+0x6d8.
+using PrePassFn=std::uint32_t(*)(void*,std::uint32_t,std::uint32_t,std::uint32_t);
+PrePassFn originalPrePass=nullptr, originalPrePassView=nullptr;
+using StaticListFn=std::uint32_t(*)(void*,void*,void*);
+StaticListFn originalPositionList=nullptr, originalDepthList=nullptr;
+constexpr std::size_t kStaticVisibility=0x6d8;
+struct VisibleBits { // As the engine's bit array: inline words, heap words, count.
+    std::uint32_t inlineWords[4]{}; std::uint32_t* words=nullptr; std::int32_t bits=0, capacity=0;
+};
+static_assert(sizeof(VisibleBits)==32);
+struct SharedPrePass {
+    bool armed=false, ready=false;
+    std::byte* scene=nullptr;
+    std::vector<std::uint32_t> all, eyes, rest[4]; // Seen by all four; by both whole-eye views only; own.
+    bool any[2]{}, anyRest[4]{};
+    std::int32_t bits=0;
+    std::uint64_t frames=0, meshes[3]{};
+} prePass;
+bool ReadViewConstants(void* rhi,std::size_t table,int slot,void* out,std::size_t bytes) {
+    std::byte* buffers=nullptr; std::memcpy(&buffers,static_cast<std::byte*>(rhi)+table,sizeof(buffers));
+    std::byte* constants=nullptr; if (buffers) std::memcpy(&constants,buffers+8*slot,sizeof(constants));
+    std::byte* shadow=nullptr; if (constants) std::memcpy(&shadow,constants+0x5c,sizeof(shadow));
+    if (!shadow) return false;
+    std::memcpy(out,shadow,bytes); return true;
+}
+bool PreparePrePass(void* renderer) {
+    std::byte* views=singlePassPairViews;
+    std::memcpy(&prePass.scene,renderer,sizeof(prePass.scene));
+    void* rhi=nullptr; std::memcpy(&rhi,reinterpret_cast<void*>(gameBase+0x21f6ed0),sizeof(rhi));
+    ComPtr<ID3D11Device> device; if (gameContext) gameContext->GetDevice(&device);
+    if (!prePass.scene || !rhi || !device || !sharedDraws.Initialise(device.Get(),gameContext)) return false;
+    const std::uint32_t* words[4]{};
+    for (int i=0;i<4;++i) {
+        const auto* map=views+i*0x1380+kStaticVisibility;
+        std::int32_t bits=0; std::memcpy(&words[i],map+0x10,sizeof(words[i])); std::memcpy(&bits,map+0x18,sizeof(bits));
+        if (!words[i]) words[i]=reinterpret_cast<const std::uint32_t*>(map);
+        if (i==0) prePass.bits=bits;
+        if (bits<=0 || bits!=prePass.bits) return false;
+    }
+    const std::size_t count=(static_cast<std::size_t>(prePass.bits)+31)/32;
+    prePass.all.resize(count); prePass.eyes.resize(count); for (auto& r:prePass.rest) r.resize(count);
+    std::uint32_t any[6]{};
+    for (std::size_t w=0;w<count;++w) {
+        const std::uint32_t eyes=words[0][w]&words[1][w], all=eyes&words[2][w]&words[3][w];
+        prePass.all[w]=all; prePass.eyes[w]=eyes&~all; any[4]|=all; any[5]|=eyes&~all;
+        prePass.meshes[0]+=std::popcount(all); prePass.meshes[1]+=std::popcount(eyes&~all);
+        for (int i=0;i<4;++i) {
+            const std::uint32_t own=words[i][w]&~(i<2 ? eyes : all);
+            prePass.rest[i][w]=own; any[i]|=own; prePass.meshes[2]+=std::popcount(own);
+        }
+    }
+    prePass.any[0]=any[4]!=0; prePass.any[1]=any[5]!=0;
+    for (int i=0;i<4;++i) prePass.anyRest[i]=any[i]!=0;
+    // Each view's constants, as the engine computes them (left eye's last).
+    static std::array<adapter::SharedDraws::View,4> shared;
+    for (int i=3;i>=0;--i) {
+        std::byte* view=views+i*0x1380;
+        originalViewConstants(rhi,view);
+        auto& s=shared[i];
+        if (!ReadViewConstants(rhi,0x4f4,1,s.vertex.data(),s.vertex.size()) || !ReadViewConstants(rhi,0x524,2,s.pixel.data(),s.pixel.size()) ||
+            !ReadViewConstants(rhi,0x504,4,s.hull.data(),s.hull.size()) || !ReadViewConstants(rhi,0x514,5,s.domain.data(),s.domain.size())) return false;
+        std::int32_t rect[4]{}; std::memcpy(rect,view+0x6c,sizeof(rect));
+        s.viewport={static_cast<float>(rect[0]),static_cast<float>(rect[1]),static_cast<float>(rect[2]),static_cast<float>(rect[3]),0.f,1.f};
+    }
+    return sharedDraws.SetViews(shared);
+}
+std::uint32_t HookPrePass(void* renderer,std::uint32_t group,std::uint32_t clear,std::uint32_t view) {
+    std::byte* views=nullptr; std::int32_t count=0;
+    std::memcpy(&views,static_cast<std::byte*>(renderer)+0x6c,sizeof(views)); std::memcpy(&count,static_cast<std::byte*>(renderer)+0x74,sizeof(count));
+    prePass.armed=sharedDrawsEnabled && group==1 && view==~0u && count==4 && views && views==singlePassPairViews && OnRenderCommandThread();
+    prePass.ready=prePass.armed && PreparePrePass(renderer);
+    const auto result=originalPrePass(renderer,group,clear,view);
+    if (prePass.armed) {
+        const auto frame=++prePass.frames; const auto& c=sharedDraws.Counts();
+        if (Interesting(frame) || frame%2700==0)
+            Log("SharedDraws frames=%llu ready=%d nvidia=%d draws=%llu repeatedPerView=%llu shaders=%llu rejected=%llu unknown=%llu meshes(all4=%llu eyes=%llu own=%llu) last=%s",
+                static_cast<unsigned long long>(frame),prePass.ready,sharedDraws.Nvidia(),static_cast<unsigned long long>(c.merged),
+                static_cast<unsigned long long>(c.repeated),static_cast<unsigned long long>(c.patched),static_cast<unsigned long long>(c.rejected),
+                static_cast<unsigned long long>(c.unknown),static_cast<unsigned long long>(prePass.meshes[0]),
+                static_cast<unsigned long long>(prePass.meshes[1]),static_cast<unsigned long long>(prePass.meshes[2]),sharedDraws.LastRejection().c_str());
+    }
+    prePass.armed=prePass.ready=false;
+    return result;
+}
+std::uint32_t HookPrePassView(void* renderer,std::uint32_t group,std::uint32_t clear,std::uint32_t view) {
+    // Every view's depth is cleared before the left eye draws for all.
+    return originalPrePassView(renderer,group,clear,prePass.ready ? (view+1)&3 : view);
+}
+std::uint32_t DrawStaticList(StaticListFn original,void* list,void* view,void* visible) {
+    if (!prePass.ready) return original(list,view,visible);
+    // Only the world group's lists; the foreground's keep their own order.
+    const auto offset=static_cast<std::byte*>(list)-(prePass.scene+0x1870);
+    if (offset!=16 && offset!=108 && offset!=200 && offset!=292) return original(list,view,visible);
+    const auto index=(static_cast<std::byte*>(view)-singlePassPairViews)/0x1380;
+    if (index<0 || index>3) return original(list,view,visible);
+    const auto draw=[&](std::vector<std::uint32_t>& words) {
+        VisibleBits bits; bits.words=words.data(); bits.bits=bits.capacity=prePass.bits;
+        return original(list,view,&bits);
+    };
+    std::uint32_t drawn=0;
+    if (index==0) for (int set=0;set<2;++set) {
+        if (!prePass.any[set]) continue;
+        if (sharedDraws.Begin(set ? 3u : 15u)) {
+            drawn|=draw(set ? prePass.eyes : prePass.all);
+            sharedDraws.End();
+        } else {
+            // The other views already left these out: one frame without them.
+            drawn|=draw(set ? prePass.eyes : prePass.all);
+            if (sharedDrawsEnabled) Log("SharedDraws failed: %s; every view draws its own from here",sharedDraws.LastRejection().c_str());
+            sharedDrawsEnabled=false;
+        }
+    }
+    if (prePass.anyRest[index]) drawn|=draw(prePass.rest[index]);
+    return drawn;
+}
+std::uint32_t HookPositionList(void* list,void* view,void* visible) { return DrawStaticList(originalPositionList,list,view,visible); }
+std::uint32_t HookDepthList(void* list,void* view,void* visible) { return DrawStaticList(originalDepthList,list,view,visible); }
 // Occlusion culling of one view (0x36a5e0: scene, view), between frustum
 // culling and the draw lists. An inner view lies inside its eye's whole view
 // and has the same eye point, so whatever the left eye's queries hid is hidden
@@ -4558,6 +4713,27 @@ bool InstallHooks(HINSTANCE module) {
                 reinterpret_cast<void*>(&HookInitViews),reinterpret_cast<void**>(&originalInitViews)});
             hooks.push_back({reinterpret_cast<void*>(gameBase+0x902560),
                 reinterpret_cast<void*>(&HookBeginOcclusionTests),reinterpret_cast<void**>(&originalBeginOcclusionTests)});
+            const bool shareDraws=quadRequested && adapter::build::selected==adapter::build::Store::Steam &&
+                wcsstr(GetCommandLineW(),L"-kf2vr-no-shared-draws")==nullptr;
+            sharedDrawsEnabled=shareDraws;
+            if (shareDraws) {
+                hooks.push_back({reinterpret_cast<void*>(gameBase+0x913350),
+                    reinterpret_cast<void*>(&HookPrePass),reinterpret_cast<void**>(&originalPrePass)});
+                hooks.push_back({reinterpret_cast<void*>(gameBase+0x913440),
+                    reinterpret_cast<void*>(&HookPrePassView),reinterpret_cast<void**>(&originalPrePassView)});
+                hooks.push_back({reinterpret_cast<void*>(gameBase+0x907080),
+                    reinterpret_cast<void*>(&HookPositionList),reinterpret_cast<void**>(&originalPositionList)});
+                hooks.push_back({reinterpret_cast<void*>(gameBase+0x906ce0),
+                    reinterpret_cast<void*>(&HookDepthList),reinterpret_cast<void**>(&originalDepthList)});
+                hooks.push_back({contextTable[20],
+                    reinterpret_cast<void*>(&HookDrawIndexedInstanced),reinterpret_cast<void**>(&originalDrawIndexedInstanced)});
+                hooks.push_back({contextTable[21],
+                    reinterpret_cast<void*>(&HookDrawInstanced),reinterpret_cast<void**>(&originalDrawInstanced)});
+                hooks.push_back({(*reinterpret_cast<void***>(device.Get()))[12],
+                    reinterpret_cast<void*>(&HookCreateVertexShader),reinterpret_cast<void**>(&originalCreateVertexShader)});
+                hooks.push_back({(*reinterpret_cast<void***>(device.Get()))[15],
+                    reinterpret_cast<void*>(&HookCreatePixelShader),reinterpret_cast<void**>(&originalCreatePixelShader)});
+            }
             hooks.push_back({reinterpret_cast<void*>(gameBase+0x36a5e0),
                 reinterpret_cast<void*>(&HookOcclusionCull),reinterpret_cast<void**>(&originalOcclusionCull)});
             hooks.push_back({reinterpret_cast<void*>(gameBase+0xcd61d0),
